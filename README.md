@@ -4,6 +4,8 @@ Windows desktop client for **OpenWebRX+** receivers (PySide6, pure NumPy, PortAu
 
 Works with your own local OpenWebRX+ instance (e.g. `http://192.168.1.100:8073`) or public receivers listed on **[Receiverbook — OpenWebRX Directory](https://www.receiverbook.de/?type=openwebrx&band=)**.
 
+![OpenWebRX+ Desktop GUI — 40m FT8 & Shortwave Waterfall with Local PC Audio DSP](assets/screenshot.jpg)
+
 ## Features
 
 ### Receiver & Waterfall
