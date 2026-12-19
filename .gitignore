@@ -1,0 +1,28 @@
+# Python & Virtual Environments
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+
+# PyInstaller & Build Artifacts
+build/
+dist/
+_internal/
+*.exe
+*.zip
+
+# Local Runtime Config & Recordings
+config.json
+recordings/
+*.wav
+*.log
+*_test.json
+
+# IDE & OS Files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

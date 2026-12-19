@@ -1,0 +1,1949 @@
+"""Main Window for OpenWebRX+ Desktop GUI with Local PC Audio DSP."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import json
+import math
+import os
+import re
+import sys
+import webbrowser
+from typing import Optional
+
+from PySide6.QtCore import QRect, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QAction, QBrush, QColor, QFont, QKeySequence, QPainter, QShortcut, QTextCursor
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QFrame,
+    QGridLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QPlainTextEdit,
+    QProgressBar,
+    QPushButton,
+    QScrollArea,
+    QSlider,
+    QSplitter,
+    QStatusBar,
+    QStyle,
+    QStyledItemDelegate,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+from .digimodes_panel import DigiModesPanel
+from .dsp import AudioDSPEngine
+from .waterfall_widget import COLORMAPS, WaterfallWidget
+from .ws_client import OpenWebRXClient
+
+MODE_DEFAULTS: dict[str, tuple[int, int]] = {
+    "sam": (-4500, 4500),  # ±4.5 kHz audio (9 kHz RF) — sweet spot for SW
+    "am": (-4000, 4000),
+    "lsb": (-2700, -300),
+    "usb": (300, 2700),
+    "cw": (650, 950),
+    "nfm": (-4000, 4000),
+    "wfm": (-75000, 75000),
+}
+
+TUNING_STEPS = [10, 50, 100, 500, 1000, 2500, 5000, 9000, 10000, 12500, 25000]
+
+WSJT_MODES: dict[str, tuple[int, int, float]] = {
+    # mode_key: (low_cut, high_cut, cycle_seconds)
+    "ft8": (100, 3000, 15.0),
+    "ft4": (100, 3000, 7.5),
+    "wspr": (1350, 1650, 120.0),
+    "jt65": (100, 3000, 60.0),
+    "jt9": (100, 3000, 60.0),
+}
+
+FT8_BAND_PRESETS: list[tuple[str, int, str]] = [
+    ("80m", 3573000, "80m"),
+    ("40m", 7074000, "40m"),
+    ("30m", 10136000, "30m"),
+    ("20m", 14074000, "20m"),
+    ("15m", 21074000, "15m"),
+    ("10m", 28074000, "10m"),
+]
+
+
+def _grid_to_latlon(grid: str) -> Optional[tuple[float, float]]:
+    g = grid.strip().upper()
+    if len(g) < 4:
+        return None
+    if not ("A" <= g[0] <= "R" and "A" <= g[1] <= "R" and g[2].isdigit() and g[3].isdigit()):
+        return None
+    lon = (ord(g[0]) - ord("A")) * 20.0 - 180.0 + int(g[2]) * 2.0 + 1.0
+    lat = (ord(g[1]) - ord("A")) * 10.0 - 90.0 + int(g[3]) * 1.0 + 0.5
+    return lat, lon
+
+
+def _haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> int:
+    r = 6371.0
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp = math.radians(lat2 - lat1)
+    dl = math.radians(lon2 - lon1)
+    a = math.sin(dp / 2.0) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2.0) ** 2
+    return int(round(2.0 * r * math.asin(min(1.0, math.sqrt(a)))))
+
+DARK_QSS = """
+QMainWindow, QWidget {
+    background-color: #0f131a;
+    color: #e2e8f0;
+    font-family: "Segoe UI", sans-serif;
+    font-size: 9pt;
+}
+QGroupBox {
+    border: 1px solid #263042;
+    border-radius: 6px;
+    margin-top: 10px;
+    padding: 8px 8px 6px 8px;
+    font-weight: 600;
+    color: #93c5fd;
+    background-color: #151b26;
+}
+QGroupBox::title {
+    subcontrol-origin: margin;
+    left: 10px;
+    padding: 0 4px;
+}
+QPushButton {
+    background-color: #1e293b;
+    border: 1px solid #334155;
+    border-radius: 4px;
+    padding: 4px 8px;
+    color: #e2e8f0;
+}
+QPushButton:hover {
+    background-color: #2c3b52;
+    border-color: #475569;
+}
+QPushButton:pressed {
+    background-color: #0f172a;
+}
+QPushButton:checked {
+    background-color: #eab308;
+    color: #0f172a;
+    border-color: #facc15;
+    font-weight: 700;
+}
+QPushButton#recBtn:checked {
+    background-color: #dc2626;
+    color: #ffffff;
+    border-color: #f87171;
+}
+QPushButton#connectBtn {
+    background-color: #0284c7;
+    border-color: #38bdf8;
+    font-weight: 600;
+}
+QPushButton#connectBtn:hover {
+    background-color: #0369a1;
+}
+QLineEdit, QComboBox {
+    background-color: #0b0f16;
+    border: 1px solid #334155;
+    border-radius: 4px;
+    padding: 4px 6px;
+    color: #f1f5f9;
+}
+QLineEdit:focus, QComboBox:focus {
+    border-color: #38bdf8;
+}
+QComboBox::drop-down {
+    border: none;
+}
+QComboBox QAbstractItemView {
+    background-color: #111827;
+    border: 1px solid #38bdf8;
+    outline: 0;
+    padding: 4px;
+    color: #e2e8f0;
+}
+QSlider::groove:horizontal {
+    height: 6px;
+    background: #0b0f16;
+    border: 1px solid #263042;
+    border-radius: 3px;
+}
+QSlider::sub-page:horizontal {
+    background: #38bdf8;
+    border-radius: 3px;
+}
+QSlider::handle:horizontal {
+    background: #e2e8f0;
+    border: 1px solid #475569;
+    width: 12px;
+    margin: -4px 0;
+    border-radius: 6px;
+}
+QProgressBar {
+    background-color: #0b0f16;
+    border: 1px solid #263042;
+    border-radius: 3px;
+    text-align: center;
+    color: #e2e8f0;
+    font-size: 8pt;
+    height: 16px;
+}
+QProgressBar::chunk {
+    background-color: #22c55e;
+    border-radius: 2px;
+}
+QPlainTextEdit {
+    background-color: #0b0f16;
+    border: 1px solid #263042;
+    color: #cbd5e1;
+    font-family: Consolas, monospace;
+    font-size: 8.5pt;
+}
+QCheckBox {
+    spacing: 7px;
+    color: #e2e8f0;
+}
+QCheckBox::indicator {
+    width: 16px;
+    height: 16px;
+    border-radius: 4px;
+    border: 2px solid #94a3b8;
+    background-color: #1e293b;
+}
+QCheckBox::indicator:hover {
+    border-color: #38bdf8;
+    background-color: #28374f;
+}
+QCheckBox::indicator:checked {
+    border: 2px solid #38bdf8;
+    background-color: #0284c7;
+    __CHECK_IMG__
+}
+QCheckBox::indicator:checked:hover {
+    border-color: #7dd3fc;
+    background-color: #0ea5e9;
+}
+QCheckBox::indicator:disabled {
+    border-color: #475569;
+    background-color: #0f172a;
+}
+QStatusBar {
+    background-color: #111622;
+    border-top: 1px solid #263042;
+}
+QScrollArea {
+    border: none;
+}
+"""
+
+
+class _HighlightComboDelegate(QStyledItemDelegate):
+    """Paints a light-blue rounded pill + blue vertical bar for the active/hovered item."""
+
+    def __init__(self, combo: QComboBox) -> None:
+        super().__init__(combo)
+        self._combo = combo
+
+    def sizeHint(self, option, index) -> QSize:
+        sz = super().sizeHint(option, index)
+        return QSize(sz.width(), max(sz.height(), 28))
+
+    def paint(self, painter: QPainter, option, index) -> None:
+        painter.save()
+        painter.setRenderHint(QPainter.Antialiasing, True)
+
+        rect = option.rect.adjusted(2, 1, -2, -1)
+        is_current = index.row() == self._combo.currentIndex()
+        is_hovered = bool(option.state & (QStyle.State_Selected | QStyle.State_MouseOver))
+
+        if is_current:
+            # Light-blue background rectangle + bright blue vertical bar on the left
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor(56, 189, 248, 72))
+            painter.drawRoundedRect(rect, 4, 4)
+            bar_rect = QRect(rect.left(), rect.top() + 2, 4, rect.height() - 4)
+            painter.setBrush(QColor(56, 189, 248))
+            painter.drawRoundedRect(bar_rect, 2, 2)
+        elif is_hovered:
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor(56, 189, 248, 36))
+            painter.drawRoundedRect(rect, 4, 4)
+            bar_rect = QRect(rect.left(), rect.top() + 4, 3, rect.height() - 8)
+            painter.setBrush(QColor(125, 211, 252, 180))
+            painter.drawRoundedRect(bar_rect, 1, 1)
+
+        text_rect = rect.adjusted(12, 0, -6, 0)
+        font = QFont(option.font)
+        if is_current:
+            font.setWeight(QFont.DemiBold)
+            painter.setPen(QColor(248, 250, 252))
+        else:
+            painter.setPen(QColor(226, 232, 240))
+        painter.setFont(font)
+        text = str(index.data(Qt.DisplayRole) or "")
+        elided = painter.fontMetrics().elidedText(text, Qt.ElideRight, text_rect.width())
+        painter.drawText(text_rect, Qt.AlignVCenter | Qt.AlignLeft, elided)
+        painter.restore()
+
+
+class MainWindow(QMainWindow):
+    """OpenWebRX+ Desktop GUI Client."""
+
+    cw_text_signal = Signal(str)
+
+    def __init__(self, config_path: str) -> None:
+        super().__init__()
+        self._config_path = config_path
+        self._cfg = self._load_config()
+
+        self.setWindowTitle("OpenWebRX+ Desktop — Local PC Audio DSP")
+        self.resize(1380, 840)
+        self.setStyleSheet(self._build_stylesheet())
+
+        # Receiver state
+        self._connected = False
+        self._dsp_started = False
+        self._center_freq = 7350000
+        self._bandwidth = 2048000
+        self._offset_freq = 0
+        self._low_cut = -4500
+        self._high_cut = 4500
+        self._mod = "sam"
+        self._secondary_mod: str | bool = False
+        self._rx_gps: Optional[tuple[float, float]] = None
+        self._pending_ft8_freq: Optional[int] = None
+        self._pending_digi_tune: Optional[tuple[int, str, int, int]] = None
+        self._squelch = -150
+        self._tuning_step = 1000
+        self._current_profile_id = ""
+        self._updating_profiles = False
+        self._server_cpu = 0.0
+        self._server_temp = 0.0
+        self._server_clients = 0
+        self._net_kbps = 0.0
+
+        # Backend engines
+        self.dsp = AudioDSPEngine()
+        self.dsp.cw.set_callback(self.cw_text_signal.emit)
+        self.client = OpenWebRXClient(self.dsp, self)
+
+        self._build_ui()
+        self._wire_signals()
+        self._apply_saved_settings()
+        self._setup_shortcuts()
+
+        # Start local audio engine
+        dev_idx = self._current_audio_device()
+        try:
+            self.dsp.start(device=dev_idx)
+        except Exception as exc:
+            self._append_log(f"Audio init error: {exc}", True)
+
+        # Periodic telemetry timer (60 ms for crisp CW key-down LED & buffer meter)
+        self._telem_timer = QTimer(self)
+        self._telem_timer.timeout.connect(self._refresh_telemetry)
+        self._telem_timer.start(60)
+
+        # Auto-connect on startup
+        if self._cfg.get("auto_connect", True):
+            QTimer.singleShot(250, self._on_connect_clicked)
+
+    @staticmethod
+    def _build_stylesheet() -> str:
+        """Build DARK_QSS with resolved path to bundled white checkmark icon."""
+        roots = []
+        if getattr(sys, "frozen", False):
+            meipass = getattr(sys, "_MEIPASS", "")
+            if meipass:
+                roots.append(meipass)
+            roots.append(os.path.dirname(sys.executable))
+        roots.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        check_rule = ""
+        for root in roots:
+            cand = os.path.join(root, "assets", "check.png")
+            if os.path.exists(cand):
+                url = cand.replace("\\", "/")
+                check_rule = f'image: url("{url}");'
+                break
+        return DARK_QSS.replace("__CHECK_IMG__", check_rule)
+
+    # ------------------------------------------------------------------
+    # Config persistence
+    # ------------------------------------------------------------------
+    def _load_config(self) -> dict:
+        if os.path.exists(self._config_path):
+            try:
+                with open(self._config_path, "r", encoding="utf-8") as f:
+                    return json.load(f)
+            except Exception:
+                pass
+        return {}
+
+    def _save_config(self) -> None:
+        p = self.dsp.get_params()
+        data = {
+            "server_url": self.url_edit.text().strip(),
+            "magic_key": self.key_edit.text(),
+            "auto_connect": True,
+            "colormap": self.cmap_combo.currentText(),
+            "show_spectrum": self.spec_chk.isChecked(),
+            "show_bookmarks": self.bm_chk.isChecked(),
+            "wf_min": self.wf_min_slider.value(),
+            "wf_max": self.wf_max_slider.value(),
+            "dsp": p.__dict__,
+            "audio_device_name": self.dev_combo.currentText(),
+            "cw_auto_pitch": self.cw_auto_pitch_chk.isChecked(),
+            "cw_pitch_hz": self.cw_pitch_slider.value(),
+            "cw_squelch_db": self.cw_sq_slider.value(),
+        }
+        try:
+            with open(self._config_path, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2)
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------------
+    # UI Construction
+    # ------------------------------------------------------------------
+    def _build_ui(self) -> None:
+        central = QWidget()
+        self.setCentralWidget(central)
+        root = QVBoxLayout(central)
+        root.setContentsMargins(6, 6, 6, 4)
+        root.setSpacing(6)
+
+        # === Top Connection Bar ===
+        top_bar = QHBoxLayout()
+        top_bar.setSpacing(8)
+
+        lbl_srv = QLabel("Server:")
+        self.url_edit = QLineEdit(self._cfg.get("server_url", "http://192.168.1.100:8073"))
+        self.url_edit.setFixedWidth(220)
+        self.url_edit.setPlaceholderText("http://192.168.1.100:8073")
+
+        lbl_key = QLabel("Key:")
+        self.key_edit = QLineEdit(self._cfg.get("magic_key", ""))
+        self.key_edit.setFixedWidth(85)
+        self.key_edit.setPlaceholderText("optional")
+
+        self.connect_btn = QPushButton("Connect")
+        self.connect_btn.setObjectName("connectBtn")
+        self.connect_btn.setFixedWidth(92)
+
+        self.rx_info_lbl = QLabel("Disconnected")
+        self.rx_info_lbl.setStyleSheet("color: #94a3b8; font-weight: 600;")
+
+        self.web_settings_btn = QPushButton("Web Settings")
+        self.web_settings_btn.setToolTip("Open OpenWebRX+ Settings in your web browser")
+        self.ft8_toggle_btn = QPushButton("FT8 / WSJT")
+        self.ft8_toggle_btn.setCheckable(True)
+        self.ft8_toggle_btn.setToolTip("Show/Hide FT8 / FT4 / WSPR Decoder table (Pi WSJT-X 2.7)")
+        self.map_btn = QPushButton("Map")
+        self.map_btn.setToolTip("Open OpenWebRX+ Receiver Map (<server>/map) in your web browser")
+        self.cw_toggle_btn = QPushButton("CW Dec")
+        self.cw_toggle_btn.setCheckable(True)
+        self.cw_toggle_btn.setToolTip("Show/Hide Local CW Morse Decoder panel")
+        self.digi_toggle_btn = QPushButton("Digi Local")
+        self.digi_toggle_btn.setCheckable(True)
+        self.digi_toggle_btn.setToolTip("Show/Hide Local PC Digital Decoders (WEFAX, SSTV, RTTY, NAVTEX, PSK31/63)")
+        self.log_toggle_btn = QPushButton("Log")
+        self.log_toggle_btn.setCheckable(True)
+
+        top_bar.addWidget(lbl_srv)
+        top_bar.addWidget(self.url_edit)
+        top_bar.addWidget(lbl_key)
+        top_bar.addWidget(self.key_edit)
+        top_bar.addWidget(self.connect_btn)
+        top_bar.addSpacing(8)
+        top_bar.addWidget(self.rx_info_lbl, 1)
+        top_bar.addWidget(self.web_settings_btn)
+        top_bar.addWidget(self.ft8_toggle_btn)
+        top_bar.addWidget(self.map_btn)
+        top_bar.addWidget(self.cw_toggle_btn)
+        top_bar.addWidget(self.digi_toggle_btn)
+        top_bar.addWidget(self.log_toggle_btn)
+        root.addLayout(top_bar)
+
+        # === Main Splitter: Left (Waterfall + CW Decoder + Log) | Right (Controls Dock) ===
+        main_split = QSplitter(Qt.Horizontal)
+
+        # Left side: Waterfall + Collapsible CW Decoder + Collapsible Log
+        left_split = QSplitter(Qt.Vertical)
+        self.waterfall = WaterfallWidget()
+        left_split.addWidget(self.waterfall)
+
+        # --- Collapsible fldigi-style CW Decoder Panel ---
+        self.cw_panel = QFrame()
+        self.cw_panel.setStyleSheet(
+            "QFrame { background-color: #111622; border: 1px solid #263042; border-radius: 5px; }"
+        )
+        cw_layout = QVBoxLayout(self.cw_panel)
+        cw_layout.setContentsMargins(8, 6, 8, 6)
+        cw_layout.setSpacing(5)
+
+        cw_bar = QHBoxLayout()
+        cw_bar.setSpacing(8)
+        self.cw_enable_chk = QCheckBox("CW Decoder")
+        self.cw_enable_chk.setStyleSheet("font-weight: 600; color: #4ade80; border: none;")
+
+        self.cw_led = QLabel("●")
+        self.cw_led.setFixedWidth(16)
+        self.cw_led.setAlignment(Qt.AlignCenter)
+        self.cw_led.setStyleSheet("color: #334155; font-size: 13pt; border: none;")
+        self.cw_led.setToolTip("CW tone key-down indicator")
+
+        self.cw_wpm_lbl = QLabel("20 WPM")
+        self.cw_wpm_lbl.setFixedWidth(64)
+        self.cw_wpm_lbl.setStyleSheet("color: #fde047; font-family: Consolas; font-weight: 700; border: none;")
+
+        self.cw_reset_wpm_btn = QPushButton("Reset WPM")
+        self.cw_reset_wpm_btn.setStyleSheet("padding: 2px 6px; font-size: 8pt;")
+
+        self.cw_auto_pitch_chk = QCheckBox("Auto Pitch")
+        self.cw_auto_pitch_chk.setChecked(True)
+        self.cw_auto_pitch_chk.setStyleSheet("border: none;")
+
+        self.cw_pitch_slider = QSlider(Qt.Horizontal)
+        self.cw_pitch_slider.setRange(400, 1200)
+        self.cw_pitch_slider.setValue(780)
+        self.cw_pitch_slider.setFixedWidth(95)
+        self.cw_pitch_slider.setEnabled(False)
+
+        self.cw_pitch_lbl = QLabel("780 Hz")
+        self.cw_pitch_lbl.setFixedWidth(52)
+        self.cw_pitch_lbl.setStyleSheet("color: #7dd3fc; font-family: Consolas; border: none;")
+
+        lbl_cw_sq = QLabel("SNR:")
+        lbl_cw_sq.setStyleSheet("border: none;")
+        self.cw_sq_slider = QSlider(Qt.Horizontal)
+        self.cw_sq_slider.setRange(15, 120)  # 1.5 .. 12.0 dB
+        self.cw_sq_slider.setValue(45)
+        self.cw_sq_slider.setFixedWidth(75)
+        self.cw_sq_lbl = QLabel("4.5 dB")
+        self.cw_sq_lbl.setFixedWidth(44)
+        self.cw_sq_lbl.setStyleSheet("font-family: Consolas; border: none;")
+
+        self.cw_sym_lbl = QLabel("")
+        self.cw_sym_lbl.setFixedWidth(60)
+        self.cw_sym_lbl.setStyleSheet("color: #facc15; font-family: Consolas; font-weight: 700; border: none;")
+
+        self.cw_copy_btn = QPushButton("Copy")
+        self.cw_copy_btn.setStyleSheet("padding: 2px 7px; font-size: 8pt;")
+        self.cw_clear_btn = QPushButton("Clear")
+        self.cw_clear_btn.setStyleSheet("padding: 2px 7px; font-size: 8pt;")
+
+        for w in (
+            self.cw_enable_chk,
+            self.cw_led,
+            self.cw_wpm_lbl,
+            self.cw_reset_wpm_btn,
+            self.cw_auto_pitch_chk,
+            self.cw_pitch_slider,
+            self.cw_pitch_lbl,
+            lbl_cw_sq,
+            self.cw_sq_slider,
+            self.cw_sq_lbl,
+            self.cw_sym_lbl,
+        ):
+            cw_bar.addWidget(w)
+        cw_bar.addStretch()
+        cw_bar.addWidget(self.cw_copy_btn)
+        cw_bar.addWidget(self.cw_clear_btn)
+        cw_layout.addLayout(cw_bar)
+
+        self.cw_text = QPlainTextEdit()
+        self.cw_text.setReadOnly(True)
+        self.cw_text.setPlaceholderText("Decoded CW text will appear here (tune a CW signal in CW / USB / LSB mode)...")
+        self.cw_text.setStyleSheet(
+            "QPlainTextEdit { background-color: #070b11; color: #4ade80; font-family: Consolas; font-size: 11pt; border: 1px solid #1e293b; padding: 4px; }"
+        )
+        self.cw_text.setMinimumHeight(95)
+        self.cw_text.setMaximumHeight(200)
+        cw_layout.addWidget(self.cw_text)
+
+        self.cw_panel.setVisible(False)
+        left_split.addWidget(self.cw_panel)
+
+        # --- Collapsible WSJT-X style FT8 / FT4 / WSPR Decoder Panel ---
+        self.ft8_panel = QFrame()
+        self.ft8_panel.setStyleSheet(
+            "QFrame { background-color: #111622; border: 1px solid #263042; border-radius: 5px; }"
+        )
+        ft8_layout = QVBoxLayout(self.ft8_panel)
+        ft8_layout.setContentsMargins(8, 6, 8, 6)
+        ft8_layout.setSpacing(5)
+
+        ft8_bar = QHBoxLayout()
+        ft8_bar.setSpacing(6)
+
+        self.ft8_enable_chk = QCheckBox("WSJT Decode:")
+        self.ft8_enable_chk.setStyleSheet("font-weight: 600; color: #38bdf8; border: none;")
+
+        self.ft8_mode_combo = QComboBox()
+        self.ft8_mode_combo.setFixedWidth(74)
+        self.ft8_mode_combo.setItemDelegate(_HighlightComboDelegate(self.ft8_mode_combo))
+        for mk in ("ft8", "ft4", "wspr", "jt65", "jt9"):
+            self.ft8_mode_combo.addItem(mk.upper(), mk)
+
+        self.ft8_cycle_bar = QProgressBar()
+        self.ft8_cycle_bar.setRange(0, 150)
+        self.ft8_cycle_bar.setValue(0)
+        self.ft8_cycle_bar.setFixedWidth(125)
+        self.ft8_cycle_bar.setFormat("UTC 0.0 / 15s")
+
+        lbl_jump = QLabel("FT8:")
+        lbl_jump.setStyleSheet("color: #94a3b8; border: none;")
+
+        ft8_bar.addWidget(self.ft8_enable_chk)
+        ft8_bar.addWidget(self.ft8_mode_combo)
+        ft8_bar.addWidget(self.ft8_cycle_bar)
+        ft8_bar.addWidget(lbl_jump)
+
+        for b_lbl, b_freq, prof_hint in FT8_BAND_PRESETS:
+            jb = QPushButton(b_lbl)
+            jb.setFixedWidth(36)
+            jb.setStyleSheet("padding: 2px 3px; font-size: 8pt;")
+            jb.setToolTip(f"Jump to {b_lbl} FT8 ({b_freq / 1e6:.3f} MHz USB)")
+            jb.clicked.connect(lambda _=False, f=b_freq, ph=prof_hint: self._jump_ft8_band(f, ph))
+            ft8_bar.addWidget(jb)
+
+        self.ft8_cq_only_chk = QCheckBox("CQ only")
+        self.ft8_cq_only_chk.setStyleSheet("border: none;")
+        self.ft8_count_lbl = QLabel("0 decodes")
+        self.ft8_count_lbl.setStyleSheet("color: #94a3b8; font-family: Consolas; font-size: 8pt; border: none;")
+        self.ft8_clear_btn = QPushButton("Clear")
+        self.ft8_clear_btn.setStyleSheet("padding: 2px 7px; font-size: 8pt;")
+
+        ft8_bar.addStretch()
+        ft8_bar.addWidget(self.ft8_cq_only_chk)
+        ft8_bar.addWidget(self.ft8_count_lbl)
+        ft8_bar.addWidget(self.ft8_clear_btn)
+        ft8_layout.addLayout(ft8_bar)
+
+        self.ft8_table = QTableWidget(0, 8)
+        self.ft8_table.setHorizontalHeaderLabels(["UTC", "Mode", "dB", "DT", "Freq (MHz)", "Message", "Grid / Dist", "Country"])
+        self.ft8_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.ft8_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.ft8_table.verticalHeader().setVisible(False)
+        self.ft8_table.verticalHeader().setDefaultSectionSize(22)
+        self.ft8_table.setAlternatingRowColors(True)
+        self.ft8_table.setStyleSheet(
+            "QTableWidget { background-color: #070b11; alternate-background-color: #0d1320; color: #e2e8f0; "
+            "gridline-color: #1e293b; font-family: Consolas; font-size: 9pt; border: 1px solid #1e293b; }"
+            "QHeaderView::section { background-color: #151b26; color: #93c5fd; border: 1px solid #263042; padding: 3px; font-weight: 600; }"
+        )
+        hdr = self.ft8_table.horizontalHeader()
+        hdr.setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        hdr.setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        hdr.setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        hdr.setSectionResizeMode(3, QHeaderView.ResizeToContents)
+        hdr.setSectionResizeMode(4, QHeaderView.ResizeToContents)
+        hdr.setSectionResizeMode(5, QHeaderView.Stretch)
+        hdr.setSectionResizeMode(6, QHeaderView.ResizeToContents)
+        hdr.setSectionResizeMode(7, QHeaderView.ResizeToContents)
+        self.ft8_table.setMinimumHeight(130)
+        self.ft8_table.setMaximumHeight(280)
+        ft8_layout.addWidget(self.ft8_table)
+
+        self.ft8_panel.setVisible(False)
+        left_split.addWidget(self.ft8_panel)
+
+        # --- Collapsible Local Digital Modes Panel (WEFAX, SSTV, RTTY/NAVTEX, PSK31/63) ---
+        rec_dir = os.path.join(os.path.dirname(self._config_path), "recordings")
+        self.digi_panel = DigiModesPanel(self.dsp, rec_dir)
+        self.digi_panel.setVisible(False)
+        left_split.addWidget(self.digi_panel)
+
+        self.log_box = QPlainTextEdit()
+        self.log_box.setReadOnly(True)
+        self.log_box.setMaximumHeight(150)
+        self.log_box.setVisible(False)
+        left_split.addWidget(self.log_box)
+        left_split.setStretchFactor(0, 5)
+        left_split.setStretchFactor(1, 1)
+        left_split.setStretchFactor(2, 2)
+        left_split.setStretchFactor(3, 3)
+        left_split.setStretchFactor(4, 1)
+        main_split.addWidget(left_split)
+
+        # Right side: Scrollable Control Panel
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setMinimumWidth(390)
+        scroll.setMaximumWidth(480)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+
+        panel = QWidget()
+        pv = QVBoxLayout(panel)
+        pv.setContentsMargins(4, 0, 10, 6)
+        pv.setSpacing(6)
+
+        # --- 1. Receiver Tuning & Profile ---
+        rx_grp = QGroupBox("Receiver && Tuning")
+        rxl = QVBoxLayout(rx_grp)
+        rxl.setSpacing(6)
+
+        # Large Frequency Input + Step Buttons
+        freq_row = QHBoxLayout()
+        self.step_dn_btn = QPushButton("◀")
+        self.step_dn_btn.setFixedWidth(30)
+        self.step_dn_btn.setToolTip("Left-click: step down | Right-click: side-step center freq")
+        self.step_dn_btn.setContextMenuPolicy(Qt.CustomContextMenu)
+
+        self.freq_edit = QLineEdit("7.350000")
+        self.freq_edit.setAlignment(Qt.AlignCenter)
+        f_font = QFont("Consolas", 16, QFont.Bold)
+        self.freq_edit.setFont(f_font)
+        self.freq_edit.setStyleSheet("color: #fde047; background: #090d14; padding: 4px;")
+        self.freq_edit.setToolTip("Type frequency in MHz (e.g. 7.320) or kHz (e.g. 4625) and press Enter")
+
+        self.step_up_btn = QPushButton("▶")
+        self.step_up_btn.setFixedWidth(30)
+        self.step_up_btn.setToolTip("Left-click: step up | Right-click: side-step center freq")
+        self.step_up_btn.setContextMenuPolicy(Qt.CustomContextMenu)
+
+        freq_row.addWidget(self.step_dn_btn)
+        freq_row.addWidget(self.freq_edit, 1)
+        freq_row.addWidget(self.step_up_btn)
+        rxl.addLayout(freq_row)
+
+        # S-Meter
+        s_row = QHBoxLayout()
+        self.smeter_lbl = QLabel("S0 (-120 dBm)")
+        self.smeter_lbl.setFixedWidth(105)
+        self.smeter_lbl.setStyleSheet("font-family: Consolas; font-size: 8.5pt; color: #94a3b8;")
+        self.smeter_bar = QProgressBar()
+        self.smeter_bar.setRange(-130, -30)
+        self.smeter_bar.setValue(-120)
+        self.smeter_bar.setTextVisible(False)
+        self.smeter_bar.setFixedHeight(10)
+        s_row.addWidget(self.smeter_lbl)
+        s_row.addWidget(self.smeter_bar, 1)
+        rxl.addLayout(s_row)
+
+        # Profile Selector
+        prof_row = QHBoxLayout()
+        prof_row.addWidget(QLabel("Profile:"))
+        self.profile_combo = QComboBox()
+        self.profile_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.profile_combo.setMinimumContentsLength(18)
+        self.profile_combo.setItemDelegate(_HighlightComboDelegate(self.profile_combo))
+        prof_row.addWidget(self.profile_combo, 1)
+        rxl.addLayout(prof_row)
+
+        # Demodulation Modes Grid
+        mode_grid = QGridLayout()
+        mode_grid.setSpacing(4)
+        self.mode_buttons: dict[str, QPushButton] = {}
+        modes_list = [
+            ("sam", "SAM"), ("am", "AM"), ("lsb", "LSB"), ("usb", "USB"),
+            ("cw", "CW"), ("ft8", "FT8"), ("nfm", "FM"), ("wfm", "WFM"),
+        ]
+        for idx, (m_key, m_lbl) in enumerate(modes_list):
+            btn = QPushButton(m_lbl)
+            btn.setCheckable(True)
+            btn.clicked.connect(lambda _=False, mk=m_key: self._select_mode(mk))
+            self.mode_buttons[m_key] = btn
+            mode_grid.addWidget(btn, idx // 4, idx % 4)
+        rxl.addLayout(mode_grid)
+
+        # Passband Presets & Readout
+        pb_row = QHBoxLayout()
+        self.pb_lbl = QLabel("Filter: ±4.5 kHz")
+        self.pb_lbl.setStyleSheet("color: #cbd5e1; font-family: Consolas; font-size: 8pt;")
+        pb_row.addWidget(self.pb_lbl)
+        pb_row.addStretch()
+        for lbl, bw_hz in (("2.4k", 2400), ("3.2k", 3200), ("4.5k", 4500), ("5.5k", 5500), ("6k", 6000)):
+            b = QPushButton(lbl)
+            b.setFixedWidth(36)
+            b.setStyleSheet("padding: 2px 3px; font-size: 8pt;")
+            b.clicked.connect(lambda _=False, bw=bw_hz: self._apply_bw_preset(bw))
+            pb_row.addWidget(b)
+        rxl.addLayout(pb_row)
+
+        # Step + Squelch + Volume + REC
+        step_row = QHBoxLayout()
+        step_row.addWidget(QLabel("Step:"))
+        self.step_combo = QComboBox()
+        self.step_combo.setItemDelegate(_HighlightComboDelegate(self.step_combo))
+        for st in TUNING_STEPS:
+            lbl = f"{st} Hz" if st < 1000 else f"{st / 1000:g} kHz"
+            self.step_combo.addItem(lbl, st)
+        self.step_combo.setCurrentIndex(TUNING_STEPS.index(1000))
+        step_row.addWidget(self.step_combo, 1)
+
+        self.rec_btn = QPushButton("● REC WAV")
+        self.rec_btn.setObjectName("recBtn")
+        self.rec_btn.setCheckable(True)
+        step_row.addWidget(self.rec_btn)
+        rxl.addLayout(step_row)
+
+        # Volume
+        vol_row = QHBoxLayout()
+        self.mute_btn = QPushButton("🔊")
+        self.mute_btn.setCheckable(True)
+        self.mute_btn.setFixedWidth(32)
+        self.vol_slider = QSlider(Qt.Horizontal)
+        self.vol_slider.setRange(0, 150)
+        self.vol_slider.setValue(85)
+        self.vol_lbl = QLabel("85%")
+        self.vol_lbl.setFixedWidth(36)
+        vol_row.addWidget(self.mute_btn)
+        vol_row.addWidget(self.vol_slider, 1)
+        vol_row.addWidget(self.vol_lbl)
+        rxl.addLayout(vol_row)
+
+        # Squelch
+        sq_row = QHBoxLayout()
+        sq_row.addWidget(QLabel("SQ:"))
+        self.sq_slider = QSlider(Qt.Horizontal)
+        self.sq_slider.setRange(-150, -10)
+        self.sq_slider.setValue(-150)
+        self.sq_lbl = QLabel("OFF")
+        self.sq_lbl.setFixedWidth(44)
+        sq_row.addWidget(self.sq_slider, 1)
+        sq_row.addWidget(self.sq_lbl)
+        rxl.addLayout(sq_row)
+
+        # Server NR (off by default — let PC DSP handle NR!)
+        self.srv_nr_chk = QCheckBox("Server NR (Pi-side)")
+        self.srv_nr_chk.setToolTip("Keep OFF when using PC Spectral NR for cleaner audio")
+        self.srv_nr_chk.setChecked(False)
+        rxl.addWidget(self.srv_nr_chk)
+
+        pv.addWidget(rx_grp)
+
+        # --- 2. PC Local Audio DSP & Jitter Buffer ---
+        dsp_grp = QGroupBox("PC Local Audio DSP && Buffer")
+        dspl = QVBoxLayout(dsp_grp)
+        dspl.setSpacing(6)
+
+        # Output Device
+        dev_row = QHBoxLayout()
+        dev_row.addWidget(QLabel("Audio:"))
+        self.dev_combo = QComboBox()
+        self.dev_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.dev_combo.setMinimumContentsLength(16)
+        self.dev_combo.setItemDelegate(_HighlightComboDelegate(self.dev_combo))
+        for idx, name in AudioDSPEngine.list_output_devices():
+            self.dev_combo.addItem(name, idx)
+        dev_row.addWidget(self.dev_combo, 1)
+        dspl.addLayout(dev_row)
+
+        # Target Jitter Buffer (150 .. 3000 ms)
+        buf_row = QHBoxLayout()
+        buf_row.addWidget(QLabel("Buffer:"))
+        self.buf_slider = QSlider(Qt.Horizontal)
+        self.buf_slider.setRange(150, 3000)
+        self.buf_slider.setSingleStep(50)
+        self.buf_slider.setValue(650)
+        self.buf_lbl = QLabel("650 ms")
+        self.buf_lbl.setFixedWidth(54)
+        buf_row.addWidget(self.buf_slider, 1)
+        buf_row.addWidget(self.buf_lbl)
+        dspl.addLayout(buf_row)
+
+        self.buf_fill_bar = QProgressBar()
+        self.buf_fill_bar.setRange(0, 100)
+        self.buf_fill_bar.setValue(0)
+        self.buf_fill_bar.setFormat("Buffer: 0 ms (waiting)")
+        dspl.addWidget(self.buf_fill_bar)
+
+        # Spectral MMSE-STSA Noise Reduction
+        nr_hdr = QHBoxLayout()
+        self.pc_nr_chk = QCheckBox("PC Spectral NR (MMSE-STSA)")
+        self.pc_nr_chk.setChecked(True)
+        self.nr_freeze_btn = QPushButton("Freeze Noise")
+        self.nr_freeze_btn.setCheckable(True)
+        self.nr_freeze_btn.setStyleSheet("padding: 2px 6px; font-size: 8pt;")
+        self.nr_reset_btn = QPushButton("Reset")
+        self.nr_reset_btn.setStyleSheet("padding: 2px 6px; font-size: 8pt;")
+        nr_hdr.addWidget(self.pc_nr_chk, 1)
+        nr_hdr.addWidget(self.nr_freeze_btn)
+        nr_hdr.addWidget(self.nr_reset_btn)
+        dspl.addLayout(nr_hdr)
+
+        nr_str_row = QHBoxLayout()
+        nr_str_row.addWidget(QLabel("NR Strength:"))
+        self.nr_str_slider = QSlider(Qt.Horizontal)
+        self.nr_str_slider.setRange(0, 100)
+        self.nr_str_slider.setValue(65)
+        self.nr_str_lbl = QLabel("65%")
+        self.nr_str_lbl.setFixedWidth(42)
+        nr_str_row.addWidget(self.nr_str_slider, 1)
+        nr_str_row.addWidget(self.nr_str_lbl)
+        dspl.addLayout(nr_str_row)
+
+        nr_fl_row = QHBoxLayout()
+        nr_fl_row.addWidget(QLabel("Noise Floor:"))
+        self.nr_floor_slider = QSlider(Qt.Horizontal)
+        self.nr_floor_slider.setRange(-36, -6)
+        self.nr_floor_slider.setValue(-18)
+        self.nr_floor_lbl = QLabel("-18 dB")
+        self.nr_floor_lbl.setFixedWidth(42)
+        nr_fl_row.addWidget(self.nr_floor_slider, 1)
+        nr_fl_row.addWidget(self.nr_floor_lbl)
+        dspl.addLayout(nr_fl_row)
+
+        # Auto-Notch + Noise Blanker
+        an_row = QHBoxLayout()
+        self.autonotch_chk = QCheckBox("Auto-Notch (Anti-Whistle)")
+        self.autonotch_chk.setChecked(True)
+        self.notch_badge = QLabel("0 tones")
+        self.notch_badge.setStyleSheet("color: #94a3b8; font-size: 8pt;")
+        an_row.addWidget(self.autonotch_chk, 1)
+        an_row.addWidget(self.notch_badge)
+        dspl.addLayout(an_row)
+
+        nb_row = QHBoxLayout()
+        self.nb_chk = QCheckBox("Noise Blanker (QRN)")
+        self.nb_chk.setChecked(False)
+        self.nb_slider = QSlider(Qt.Horizontal)
+        self.nb_slider.setRange(25, 100)  # 2.5 .. 10.0 MAD
+        self.nb_slider.setValue(50)
+        self.nb_lbl = QLabel("5.0")
+        self.nb_lbl.setFixedWidth(30)
+        nb_row.addWidget(self.nb_chk)
+        nb_row.addWidget(self.nb_slider, 1)
+        nb_row.addWidget(self.nb_lbl)
+        dspl.addLayout(nb_row)
+
+        # Local Audio Filter (HP / LP / Warmth)
+        self.bp_chk = QCheckBox("Local Audio Filter (Butterworth)")
+        self.bp_chk.setChecked(True)
+        dspl.addWidget(self.bp_chk)
+
+        hp_row = QHBoxLayout()
+        hp_row.addWidget(QLabel("High-Pass:"))
+        self.hp_slider = QSlider(Qt.Horizontal)
+        self.hp_slider.setRange(50, 600)
+        self.hp_slider.setValue(180)
+        self.hp_lbl = QLabel("180 Hz")
+        self.hp_lbl.setFixedWidth(50)
+        hp_row.addWidget(self.hp_slider, 1)
+        hp_row.addWidget(self.hp_lbl)
+        dspl.addLayout(hp_row)
+
+        lp_row = QHBoxLayout()
+        lp_row.addWidget(QLabel("Low-Pass:"))
+        self.lp_slider = QSlider(Qt.Horizontal)
+        self.lp_slider.setRange(1200, 5500)
+        self.lp_slider.setValue(3600)
+        self.lp_lbl = QLabel("3600 Hz")
+        self.lp_lbl.setFixedWidth(50)
+        lp_row.addWidget(self.lp_slider, 1)
+        lp_row.addWidget(self.lp_lbl)
+        dspl.addLayout(lp_row)
+
+        tone_row = QHBoxLayout()
+        self.warmth_chk = QCheckBox("Warmth / De-emph")
+        self.warmth_chk.setChecked(True)
+        self.agc_chk = QCheckBox("Local AGC")
+        self.agc_chk.setChecked(True)
+        tone_row.addWidget(self.warmth_chk)
+        tone_row.addWidget(self.agc_chk)
+        dspl.addLayout(tone_row)
+
+        pv.addWidget(dsp_grp)
+
+        # --- 3. Waterfall Controls ---
+        wf_grp = QGroupBox("Waterfall && Display")
+        wfl = QVBoxLayout(wf_grp)
+        wfl.setSpacing(5)
+
+        min_row = QHBoxLayout()
+        min_row.addWidget(QLabel("Min dB:"))
+        self.wf_min_slider = QSlider(Qt.Horizontal)
+        self.wf_min_slider.setRange(-130, 0)
+        self.wf_min_slider.setValue(-88)
+        self.wf_min_lbl = QLabel("-88")
+        self.wf_min_lbl.setFixedWidth(34)
+        min_row.addWidget(self.wf_min_slider, 1)
+        min_row.addWidget(self.wf_min_lbl)
+        wfl.addLayout(min_row)
+
+        max_row = QHBoxLayout()
+        max_row.addWidget(QLabel("Max dB:"))
+        self.wf_max_slider = QSlider(Qt.Horizontal)
+        self.wf_max_slider.setRange(-110, 20)
+        self.wf_max_slider.setValue(-20)
+        self.wf_max_lbl = QLabel("-20")
+        self.wf_max_lbl.setFixedWidth(34)
+        max_row.addWidget(self.wf_max_slider, 1)
+        max_row.addWidget(self.wf_max_lbl)
+        wfl.addLayout(max_row)
+
+        wf_btns = QHBoxLayout()
+        self.wf_auto_btn = QPushButton("Auto Levels")
+        self.zoom_reset_btn = QPushButton("Reset Zoom")
+        wf_btns.addWidget(self.wf_auto_btn)
+        wf_btns.addWidget(self.zoom_reset_btn)
+        wfl.addLayout(wf_btns)
+
+        cmap_row = QHBoxLayout()
+        cmap_row.addWidget(QLabel("Theme:"))
+        self.cmap_combo = QComboBox()
+        self.cmap_combo.setItemDelegate(_HighlightComboDelegate(self.cmap_combo))
+        for name in COLORMAPS:
+            self.cmap_combo.addItem(name)
+        cmap_row.addWidget(self.cmap_combo, 1)
+        wfl.addLayout(cmap_row)
+
+        disp_row = QHBoxLayout()
+        self.spec_chk = QCheckBox("Spectrum")
+        self.spec_chk.setChecked(True)
+        self.bm_chk = QCheckBox("EiBi Bookmarks")
+        self.bm_chk.setChecked(True)
+        disp_row.addWidget(self.spec_chk)
+        disp_row.addWidget(self.bm_chk)
+        wfl.addLayout(disp_row)
+
+        pv.addWidget(wf_grp)
+        pv.addStretch()
+
+        scroll.setWidget(panel)
+        main_split.addWidget(scroll)
+        main_split.setStretchFactor(0, 1)
+        main_split.setStretchFactor(1, 0)
+        main_split.setCollapsible(1, False)
+        main_split.setSizes([960, 410])
+        root.addWidget(main_split, 1)
+
+        # === Bottom Status Bar ===
+        sb = QStatusBar()
+        self.setStatusBar(sb)
+        self.st_cursor = QLabel("Cursor: —")
+        self.st_audio = QLabel("Audio: 0 ms | Underruns: 0")
+        self.st_net = QLabel("Net: 0 kbps")
+        self.st_srv = QLabel("Server CPU: —")
+        for lbl in (self.st_cursor, self.st_audio, self.st_net, self.st_srv):
+            lbl.setStyleSheet("padding: 0 10px; font-family: Consolas; font-size: 8.5pt; color: #cbd5e1;")
+            sb.addPermanentWidget(lbl)
+
+    def _wire_signals(self) -> None:
+        # Connection bar
+        self.connect_btn.clicked.connect(self._on_connect_clicked)
+        self.url_edit.returnPressed.connect(self._on_connect_clicked)
+        self.key_edit.textChanged.connect(self.client.set_magic_key)
+        self.web_settings_btn.clicked.connect(self._open_web_settings)
+        self.ft8_toggle_btn.toggled.connect(self._on_ft8_panel_toggled)
+        self.map_btn.clicked.connect(self._open_web_map)
+        self.cw_toggle_btn.toggled.connect(self._on_cw_panel_toggled)
+        self.digi_toggle_btn.toggled.connect(self._on_digi_panel_toggled)
+        self.log_toggle_btn.toggled.connect(self.log_box.setVisible)
+
+        # Local Digital Modes controls
+        self.digi_panel.tune_requested.connect(self._on_digi_tune_requested)
+        self.digi_panel.active_changed.connect(self._on_digi_active_changed)
+        self.digi_panel.log_message.connect(lambda m: self._append_log(m, False))
+
+        # FT8 / WSJT-X controls
+        self.client.secondary_demod_received.connect(self._on_secondary_demod)
+        self.ft8_enable_chk.toggled.connect(self._on_ft8_enabled_toggled)
+        self.ft8_mode_combo.currentIndexChanged.connect(self._on_ft8_mode_changed)
+        self.ft8_clear_btn.clicked.connect(self._clear_ft8_table)
+        self.ft8_cq_only_chk.toggled.connect(self._filter_ft8_rows)
+
+        # CW Decoder controls
+        self.cw_text_signal.connect(self._on_cw_text_received)
+        self.cw_enable_chk.toggled.connect(self._on_cw_enabled_toggled)
+        self.cw_reset_wpm_btn.clicked.connect(lambda: self.dsp.cw.reset_wpm(20.0))
+        self.cw_auto_pitch_chk.toggled.connect(self._on_cw_auto_pitch_toggled)
+        self.cw_pitch_slider.valueChanged.connect(self._on_cw_pitch_changed)
+        self.cw_sq_slider.valueChanged.connect(self._on_cw_sq_changed)
+        self.cw_clear_btn.clicked.connect(self.cw_text.clear)
+        self.cw_copy_btn.clicked.connect(lambda: QApplication.clipboard().setText(self.cw_text.toPlainText()))
+
+        # WebSocket client signals
+        self.client.connected_changed.connect(self._on_connected_changed)
+        self.client.receiver_details.connect(self._on_receiver_details)
+        self.client.config_received.connect(self._on_config_received)
+        self.client.profiles_received.connect(self._on_profiles_received)
+        self.client.bookmarks_received.connect(self.waterfall.set_bookmarks)
+        self.client.smeter_received.connect(self._on_smeter)
+        self.client.cpu_received.connect(self._on_cpu)
+        self.client.temp_received.connect(self._on_temp)
+        self.client.clients_received.connect(self._on_clients)
+        self.client.fft_received.connect(self.waterfall.push_fft)
+        self.client.log_message.connect(self._append_log)
+        self.client.anti_ban_notice.connect(lambda m: self.statusBar().showMessage(m, 5000))
+        self.client.net_kbps.connect(self._on_net_kbps)
+
+        # Waterfall signals
+        self.waterfall.frequency_selected.connect(self._tune_to_frequency)
+        self.waterfall.passband_changed.connect(self._on_passband_dragged)
+        self.waterfall.bookmark_clicked.connect(self._on_bookmark_clicked)
+        self.waterfall.step_requested.connect(self._step_frequency)
+        self.waterfall.sidestep_requested.connect(self._sidestep_center)
+        self.waterfall.cursor_freq_changed.connect(
+            lambda f: self.st_cursor.setText(f"Cursor: {f / 1e6:.4f} MHz")
+        )
+
+        # Receiver controls
+        self.freq_edit.returnPressed.connect(self._on_freq_entered)
+        self.step_dn_btn.clicked.connect(lambda: self._step_frequency(-1))
+        self.step_up_btn.clicked.connect(lambda: self._step_frequency(1))
+        self.step_dn_btn.customContextMenuRequested.connect(lambda _: self._sidestep_center(-1))
+        self.step_up_btn.customContextMenuRequested.connect(lambda _: self._sidestep_center(1))
+
+        self.profile_combo.currentIndexChanged.connect(self._on_profile_selected)
+        self.step_combo.currentIndexChanged.connect(self._on_step_changed)
+        self.rec_btn.toggled.connect(self._on_rec_toggled)
+
+        self.mute_btn.toggled.connect(self._on_mute_toggled)
+        self.vol_slider.valueChanged.connect(self._on_volume_changed)
+        self.sq_slider.valueChanged.connect(self._on_squelch_changed)
+        self.srv_nr_chk.toggled.connect(self._on_server_nr_toggled)
+
+        # PC Audio DSP controls
+        self.dev_combo.currentIndexChanged.connect(self._on_audio_device_changed)
+        self.buf_slider.valueChanged.connect(self._on_buffer_changed)
+        self.pc_nr_chk.toggled.connect(lambda v: self.dsp.update_params(nr_enabled=v))
+        self.nr_freeze_btn.toggled.connect(lambda v: self.dsp.update_params(nr_freeze=v))
+        self.nr_reset_btn.clicked.connect(self.dsp.reset_noise_profile)
+        self.nr_str_slider.valueChanged.connect(self._on_nr_str_changed)
+        self.nr_floor_slider.valueChanged.connect(self._on_nr_floor_changed)
+        self.autonotch_chk.toggled.connect(lambda v: self.dsp.update_params(autonotch_enabled=v))
+        self.nb_chk.toggled.connect(lambda v: self.dsp.update_params(nb_enabled=v))
+        self.nb_slider.valueChanged.connect(self._on_nb_changed)
+        self.bp_chk.toggled.connect(lambda v: self.dsp.update_params(bp_enabled=v))
+        self.hp_slider.valueChanged.connect(self._on_hp_changed)
+        self.lp_slider.valueChanged.connect(self._on_lp_changed)
+        self.warmth_chk.toggled.connect(lambda v: self.dsp.update_params(warmth_enabled=v))
+        self.agc_chk.toggled.connect(lambda v: self.dsp.update_params(agc_enabled=v))
+
+        # Waterfall display controls
+        self.wf_min_slider.valueChanged.connect(self._on_wf_levels_changed)
+        self.wf_max_slider.valueChanged.connect(self._on_wf_levels_changed)
+        self.wf_auto_btn.clicked.connect(self._on_wf_auto)
+        self.zoom_reset_btn.clicked.connect(self.waterfall.reset_zoom)
+        self.cmap_combo.currentTextChanged.connect(self.waterfall.set_colormap)
+        self.spec_chk.toggled.connect(self.waterfall.set_show_spectrum)
+        self.bm_chk.toggled.connect(self.waterfall.set_show_bookmarks)
+
+    def _apply_saved_settings(self) -> None:
+        cmap = self._cfg.get("colormap", "Default (OpenWebRX)")
+        idx = self.cmap_combo.findText(cmap)
+        if idx >= 0:
+            self.cmap_combo.setCurrentIndex(idx)
+        self.spec_chk.setChecked(self._cfg.get("show_spectrum", True))
+        self.bm_chk.setChecked(self._cfg.get("show_bookmarks", True))
+        self.wf_min_slider.setValue(int(self._cfg.get("wf_min", -88)))
+        self.wf_max_slider.setValue(int(self._cfg.get("wf_max", -20)))
+
+        dev_name = self._cfg.get("audio_device_name", "")
+        if dev_name:
+            didx = self.dev_combo.findText(dev_name)
+            if didx >= 0:
+                self.dev_combo.setCurrentIndex(didx)
+
+        dsp_cfg = self._cfg.get("dsp", {})
+        if dsp_cfg:
+            self.vol_slider.setValue(int(round(dsp_cfg.get("volume", 0.85) * 100)))
+            self.buf_slider.setValue(int(dsp_cfg.get("target_buffer_ms", 650)))
+            self.pc_nr_chk.setChecked(bool(dsp_cfg.get("nr_enabled", True)))
+            self.nr_str_slider.setValue(int(round(dsp_cfg.get("nr_strength", 0.65) * 100)))
+            self.nr_floor_slider.setValue(int(round(dsp_cfg.get("nr_floor_db", -18.0))))
+            self.autonotch_chk.setChecked(bool(dsp_cfg.get("autonotch_enabled", True)))
+            self.nb_chk.setChecked(bool(dsp_cfg.get("nb_enabled", False)))
+            self.nb_slider.setValue(int(round(dsp_cfg.get("nb_threshold", 5.0) * 10)))
+            self.bp_chk.setChecked(bool(dsp_cfg.get("bp_enabled", True)))
+            self.hp_slider.setValue(int(round(dsp_cfg.get("hp_hz", 180.0))))
+            self.lp_slider.setValue(int(round(dsp_cfg.get("lp_hz", 3600.0))))
+            self.warmth_chk.setChecked(bool(dsp_cfg.get("warmth_enabled", True)))
+            self.agc_chk.setChecked(bool(dsp_cfg.get("agc_enabled", True)))
+
+        self.cw_auto_pitch_chk.setChecked(bool(self._cfg.get("cw_auto_pitch", True)))
+        self.cw_pitch_slider.setValue(int(self._cfg.get("cw_pitch_hz", 780)))
+        self.cw_sq_slider.setValue(int(self._cfg.get("cw_squelch_db", 45)))
+
+    def _setup_shortcuts(self) -> None:
+        QShortcut(QKeySequence(Qt.Key_Left), self, lambda: self._step_frequency(-1))
+        QShortcut(QKeySequence(Qt.Key_Right), self, lambda: self._step_frequency(1))
+        QShortcut(QKeySequence("Shift+Left"), self, lambda: self._sidestep_center(-1))
+        QShortcut(QKeySequence("Shift+Right"), self, lambda: self._sidestep_center(1))
+        QShortcut(QKeySequence("M"), self, lambda: self.mute_btn.toggle())
+        QShortcut(QKeySequence("A"), self, self._on_wf_auto)
+
+    # ------------------------------------------------------------------
+    # Connection & Server Handlers
+    # ------------------------------------------------------------------
+    def _on_connect_clicked(self) -> None:
+        if self._connected:
+            self.client.disconnect_from()
+        else:
+            self._dsp_started = False
+            self.dsp.clear_buffer()
+            self.waterfall.clear_waterfall()
+            self.client.connect_to(self.url_edit.text(), self.key_edit.text())
+
+    def _on_connected_changed(self, connected: bool, url: str) -> None:
+        self._connected = connected
+        if connected:
+            self.connect_btn.setText("Disconnect")
+            self.rx_info_lbl.setText(f"Connected to {url}")
+            self.rx_info_lbl.setStyleSheet("color: #4ade80; font-weight: 600;")
+        else:
+            self._dsp_started = False
+            self.connect_btn.setText("Connect")
+            self.rx_info_lbl.setText("Disconnected")
+            self.rx_info_lbl.setStyleSheet("color: #f87171; font-weight: 600;")
+
+    def _server_http_base(self) -> str:
+        raw = self.url_edit.text().strip() or "http://192.168.1.100:8073"
+        if raw.startswith("ws://"):
+            raw = "http://" + raw[5:]
+        elif raw.startswith("wss://"):
+            raw = "https://" + raw[6:]
+        elif not raw.startswith(("http://", "https://")):
+            raw = "http://" + raw
+        return raw.rstrip("/")
+
+    def _open_web_settings(self) -> None:
+        webbrowser.open(self._server_http_base() + "/settings")
+
+    def _open_web_map(self) -> None:
+        webbrowser.open(self._server_http_base() + "/map")
+
+    def _on_receiver_details(self, details: dict) -> None:
+        name = details.get("receiver_name", "OpenWebRX+")
+        loc = details.get("receiver_location", "")
+        locator = details.get("locator", "")
+        text = f"{name} — {loc}" + (f" ({locator})" if locator else "")
+        self.rx_info_lbl.setText(text)
+        self.setWindowTitle(f"OpenWebRX+ Desktop | {name}")
+
+    def _on_config_received(self, cfg: dict) -> None:
+        profile_changed = False
+        if "sdr_id" in cfg or "profile_id" in cfg:
+            sdr_id = cfg.get("sdr_id", "")
+            prof_id = cfg.get("profile_id", "")
+            if sdr_id and prof_id:
+                new_pid = f"{sdr_id}|{prof_id}"
+                if new_pid != self._current_profile_id:
+                    self._current_profile_id = new_pid
+                    profile_changed = True
+                    self._sync_profile_combo()
+
+        if "center_freq" in cfg:
+            self._center_freq = int(cfg["center_freq"])
+        if "samp_rate" in cfg:
+            self._bandwidth = int(cfg["samp_rate"])
+
+        self.waterfall.set_rf_params(self._center_freq, self._bandwidth)
+        if profile_changed:
+            self.waterfall.clear_waterfall()
+            self.waterfall.reset_zoom()
+
+        if "waterfall_levels" in cfg and isinstance(cfg["waterfall_levels"], dict):
+            wl = cfg["waterfall_levels"]
+            if "min" in wl and "max" in wl and not self._dsp_started:
+                self.wf_min_slider.setValue(int(wl["min"]))
+                self.wf_max_slider.setValue(int(wl["max"]))
+
+        if "tuning_step" in cfg:
+            st = int(cfg["tuning_step"])
+            self._tuning_step = st
+            idx = self.step_combo.findData(st)
+            if idx >= 0:
+                self.step_combo.setCurrentIndex(idx)
+
+        if "receiver_gps" in cfg and isinstance(cfg["receiver_gps"], dict):
+            lat = cfg["receiver_gps"].get("lat")
+            lon = cfg["receiver_gps"].get("lon")
+            if lat is not None and lon is not None:
+                self._rx_gps = (float(lat), float(lon))
+
+        if "start_mod" in cfg and (profile_changed or not self._dsp_started):
+            m = str(cfg["start_mod"]).lower()
+            if m in MODE_DEFAULTS and self._pending_ft8_freq is None and self._pending_digi_tune is None:
+                self._mod = m
+                self._low_cut, self._high_cut = MODE_DEFAULTS[m]
+
+        if self._pending_ft8_freq is not None:
+            target_f = self._pending_ft8_freq
+            self._pending_ft8_freq = None
+            half = self._bandwidth // 2
+            off = target_f - self._center_freq
+            if abs(off) <= half:
+                self._offset_freq = off
+            else:
+                self._offset_freq = 0
+                self.client.set_center_frequency(target_f)
+            self._activate_wsjt_mode(self.ft8_mode_combo.currentData() or "ft8")
+            return
+
+        if self._pending_digi_tune is not None:
+            target_f, d_mod, d_lo, d_hi = self._pending_digi_tune
+            self._pending_digi_tune = None
+            self._apply_digi_tune(target_f, d_mod, d_lo, d_hi)
+            return
+
+        if "start_offset_freq" in cfg and (profile_changed or not self._dsp_started):
+            self._offset_freq = int(cfg["start_offset_freq"])
+        else:
+            # Clamp offset inside new bandwidth
+            half = self._bandwidth // 2
+            self._offset_freq = max(-half, min(half, self._offset_freq))
+
+        self._update_tuning_ui()
+        self._push_demod_to_server()
+
+        if not self._dsp_started:
+            self._dsp_started = True
+            self.client.start_dsp()
+
+    def _on_profiles_received(self, profiles: list) -> None:
+        self._updating_profiles = True
+        try:
+            self.profile_combo.clear()
+            for p in profiles:
+                self.profile_combo.addItem(p.get("name", ""), p.get("id", ""))
+            self._sync_profile_combo()
+        finally:
+            self._updating_profiles = False
+
+    def _sync_profile_combo(self) -> None:
+        if not self._current_profile_id:
+            return
+        self._updating_profiles = True
+        try:
+            idx = self.profile_combo.findData(self._current_profile_id)
+            if idx >= 0:
+                self.profile_combo.setCurrentIndex(idx)
+        finally:
+            self._updating_profiles = False
+
+    def _on_profile_selected(self, idx: int) -> None:
+        if self._updating_profiles or idx < 0:
+            return
+        pid = self.profile_combo.itemData(idx)
+        if pid and pid != self._current_profile_id:
+            self.client.select_profile(pid)
+
+    # ------------------------------------------------------------------
+    # Tuning & Demodulation
+    # ------------------------------------------------------------------
+    def _format_pb_label(self, low_cut: int, high_cut: int) -> str:
+        if self._mod in ("am", "sam", "nfm"):
+            if abs(low_cut + high_cut) <= 50:
+                return f"Filter: ±{abs(high_cut) / 1000.0:.1f} kHz"
+            return f"Filter: {low_cut / 1000.0:+.1f}/{high_cut / 1000.0:+.1f}k"
+        bw_khz = abs(high_cut - low_cut) / 1000.0
+        return f"BW: {bw_khz:.1f} kHz"
+
+    def _update_tuning_ui(self) -> None:
+        tuned = self._center_freq + self._offset_freq
+        if not self.freq_edit.hasFocus():
+            self.freq_edit.setText(f"{tuned / 1e6:.6f}")
+
+        for mk, btn in self.mode_buttons.items():
+            btn.blockSignals(True)
+            if mk == "ft8":
+                btn.setChecked(bool(self._secondary_mod in WSJT_MODES))
+            else:
+                btn.setChecked(mk == self._mod and not (self._secondary_mod in WSJT_MODES))
+            btn.blockSignals(False)
+
+        self.pb_lbl.setText(self._format_pb_label(self._low_cut, self._high_cut))
+        self.waterfall.set_demod(self._offset_freq, self._low_cut, self._high_cut)
+        self.dsp.update_params(
+            cw_mode_active=(
+                self._mod == "cw"
+                or self.cw_enable_chk.isChecked()
+                or bool(self._secondary_mod)
+                or self.digi_panel.is_any_enabled()
+            )
+        )
+
+    def _push_demod_to_server(self) -> None:
+        self.client.set_dsp_params(
+            low_cut=self._low_cut,
+            high_cut=self._high_cut,
+            offset_freq=self._offset_freq,
+            mod=self._mod,
+            secondary_mod=self._secondary_mod,
+            squelch_level=self._squelch,
+            nr_enabled=self.srv_nr_chk.isChecked(),
+        )
+
+    def _tune_to_frequency(self, freq_hz: int) -> None:
+        half = self._bandwidth // 2
+        offset = int(freq_hz - self._center_freq)
+        if abs(offset) <= half:
+            self._offset_freq = offset
+            self._update_tuning_ui()
+            self.client.set_dsp_params(offset_freq=self._offset_freq)
+        else:
+            # Outside current window -> move center frequency (requires allow_center_freq_changes)
+            self._center_freq = int(freq_hz)
+            self._offset_freq = 0
+            self.client.set_center_frequency(self._center_freq)
+            self._update_tuning_ui()
+            self.client.set_dsp_params(offset_freq=0)
+
+    def _on_freq_entered(self) -> None:
+        raw = self.freq_edit.text().strip().replace(",", ".").lower()
+        try:
+            if raw.endswith("mhz"):
+                freq = int(round(float(raw[:-3]) * 1e6))
+            elif raw.endswith("khz"):
+                freq = int(round(float(raw[:-3]) * 1e3))
+            elif raw.endswith("hz"):
+                freq = int(round(float(raw[:-2])))
+            else:
+                val = float(raw)
+                if val < 3000.0:
+                    freq = int(round(val * 1e6))  # MHz
+                elif val < 100000.0:
+                    freq = int(round(val * 1e3))  # kHz
+                else:
+                    freq = int(round(val))  # Hz
+        except ValueError:
+            self._update_tuning_ui()
+            return
+        self.freq_edit.clearFocus()
+        self._tune_to_frequency(max(0, freq))
+
+    def _step_frequency(self, direction: int) -> None:
+        tuned = self._center_freq + self._offset_freq
+        step = max(1, self._tuning_step)
+        if direction > 0:
+            nxt = (math.floor(tuned / step) + 1) * step
+        else:
+            nxt = (math.ceil(tuned / step) - 1) * step
+        self._tune_to_frequency(max(0, int(nxt)))
+
+    def _sidestep_center(self, direction: int) -> None:
+        new_cf = max(0, int(self._center_freq + direction * (self._bandwidth // 4)))
+        self.client.set_center_frequency(new_cf)
+
+    def _select_mode(self, mode_key: str) -> None:
+        if mode_key == "ft8":
+            if self.cw_toggle_btn.isChecked():
+                self.cw_toggle_btn.setChecked(False)
+                self.cw_enable_chk.setChecked(False)
+            self.ft8_toggle_btn.setChecked(True)
+            self._activate_wsjt_mode(self.ft8_mode_combo.currentData() or "ft8")
+            return
+        self._secondary_mod = False
+        self.ft8_enable_chk.blockSignals(True)
+        self.ft8_enable_chk.setChecked(False)
+        self.ft8_enable_chk.blockSignals(False)
+        if self.ft8_toggle_btn.isChecked():
+            self.ft8_toggle_btn.setChecked(False)
+        self._mod = mode_key
+        if mode_key in MODE_DEFAULTS:
+            self._low_cut, self._high_cut = MODE_DEFAULTS[mode_key]
+        if mode_key == "cw":
+            self.cw_toggle_btn.setChecked(True)
+            self.cw_enable_chk.setChecked(True)
+        elif mode_key in ("sam", "am", "nfm", "wfm"):
+            if self.cw_toggle_btn.isChecked():
+                self.cw_toggle_btn.setChecked(False)
+            if self.cw_enable_chk.isChecked():
+                self.cw_enable_chk.setChecked(False)
+        self._update_tuning_ui()
+        self._push_demod_to_server()
+
+    def _apply_bw_preset(self, bw_hz: int) -> None:
+        if self._mod == "usb":
+            self._low_cut = 250
+            self._high_cut = min(6000, 250 + bw_hz)
+        elif self._mod == "lsb":
+            self._high_cut = -250
+            self._low_cut = max(-6000, -(250 + bw_hz))
+        else:
+            # Double-sideband (AM/SAM/FM): bw_hz is audio cutoff (±bw_hz)
+            cut = min(6000, bw_hz)
+            self._low_cut = -cut
+            self._high_cut = cut
+        self._update_tuning_ui()
+        self.client.set_dsp_params(low_cut=self._low_cut, high_cut=self._high_cut)
+
+    def _on_passband_dragged(self, low_cut: int, high_cut: int) -> None:
+        self._low_cut = low_cut
+        self._high_cut = high_cut
+        self.pb_lbl.setText(self._format_pb_label(low_cut, high_cut))
+        self.client.set_dsp_params(low_cut=low_cut, high_cut=high_cut)
+
+    def _on_bookmark_clicked(self, bm: dict) -> None:
+        freq = int(bm.get("frequency", 0))
+        mod = str(bm.get("modulation", "")).lower()
+        if mod in WSJT_MODES:
+            self.ft8_toggle_btn.setChecked(True)
+            idx = self.ft8_mode_combo.findData(mod)
+            if idx >= 0:
+                self.ft8_mode_combo.setCurrentIndex(idx)
+            if freq > 0:
+                self._tune_to_frequency(freq)
+            self._activate_wsjt_mode(mod)
+            self._append_log(f"Tuned {mod.upper()} bookmark: {bm.get('name', '')} ({freq / 1e3:.1f} kHz)", False)
+            return
+
+        if mod in MODE_DEFAULTS:
+            self._secondary_mod = False
+            self.ft8_enable_chk.blockSignals(True)
+            self.ft8_enable_chk.setChecked(False)
+            self.ft8_enable_chk.blockSignals(False)
+            if self.ft8_toggle_btn.isChecked():
+                self.ft8_toggle_btn.setChecked(False)
+            # Prefer SAM when clicking AM shortwave bookmarks if already using SAM
+            if mod == "am" and self._mod == "sam":
+                pass
+            else:
+                self._mod = mod
+                self._low_cut, self._high_cut = MODE_DEFAULTS[mod]
+        if freq > 0:
+            self._tune_to_frequency(freq)
+        self._push_demod_to_server()
+        self._append_log(f"Tuned bookmark: {bm.get('name', '')} ({freq / 1e3:.1f} kHz, {self._mod.upper()})", False)
+
+    def _on_step_changed(self, idx: int) -> None:
+        val = self.step_combo.itemData(idx)
+        if val:
+            self._tuning_step = int(val)
+
+    # ------------------------------------------------------------------
+    # Audio / DSP / Waterfall Controls
+    # ------------------------------------------------------------------
+    def _current_audio_device(self) -> Optional[int]:
+        return self.dev_combo.currentData()
+
+    def _on_audio_device_changed(self, idx: int) -> None:
+        try:
+            self.dsp.set_device(self.dev_combo.itemData(idx))
+        except Exception as exc:
+            self._append_log(f"Audio device error: {exc}", True)
+
+    def _on_mute_toggled(self, muted: bool) -> None:
+        self.mute_btn.setText("🔇" if muted else "🔊")
+        self.dsp.update_params(muted=muted)
+
+    def _on_volume_changed(self, val: int) -> None:
+        self.vol_lbl.setText(f"{val}%")
+        self.dsp.update_params(volume=val / 100.0)
+
+    def _on_squelch_changed(self, val: int) -> None:
+        self._squelch = val
+        self.sq_lbl.setText("OFF" if val <= -150 else f"{val} dB")
+        self.client.set_dsp_params(squelch_level=val)
+
+    def _on_server_nr_toggled(self, enabled: bool) -> None:
+        self.client.set_dsp_params(nr_enabled=enabled)
+
+    def _on_buffer_changed(self, ms: int) -> None:
+        self.buf_lbl.setText(f"{ms} ms")
+        self.dsp.update_params(target_buffer_ms=ms)
+
+    def _on_nr_str_changed(self, val: int) -> None:
+        self.nr_str_lbl.setText(f"{val}%")
+        self.dsp.update_params(nr_strength=val / 100.0)
+
+    def _on_nr_floor_changed(self, val: int) -> None:
+        self.nr_floor_lbl.setText(f"{val} dB")
+        self.dsp.update_params(nr_floor_db=float(val))
+
+    def _on_nb_changed(self, val: int) -> None:
+        t = val / 10.0
+        self.nb_lbl.setText(f"{t:.1f}")
+        self.dsp.update_params(nb_threshold=t)
+
+    def _on_hp_changed(self, val: int) -> None:
+        self.hp_lbl.setText(f"{val} Hz")
+        self.dsp.update_params(hp_hz=float(val))
+
+    def _on_lp_changed(self, val: int) -> None:
+        self.lp_lbl.setText(f"{val} Hz")
+        self.dsp.update_params(lp_hz=float(val))
+
+    def _on_wf_levels_changed(self) -> None:
+        lo = self.wf_min_slider.value()
+        hi = max(lo + 5, self.wf_max_slider.value())
+        self.wf_min_lbl.setText(str(lo))
+        self.wf_max_lbl.setText(str(hi))
+        self.waterfall.set_levels(lo, hi)
+
+    def _on_wf_auto(self) -> None:
+        lo, hi = self.waterfall.auto_level()
+        self.wf_min_slider.blockSignals(True)
+        self.wf_max_slider.blockSignals(True)
+        self.wf_min_slider.setValue(int(round(lo)))
+        self.wf_max_slider.setValue(int(round(hi)))
+        self.wf_min_lbl.setText(str(int(round(lo))))
+        self.wf_max_lbl.setText(str(int(round(hi))))
+        self.wf_min_slider.blockSignals(False)
+        self.wf_max_slider.blockSignals(False)
+
+    def _on_rec_toggled(self, checked: bool) -> None:
+        if checked:
+            rec_dir = os.path.join(os.path.dirname(self._config_path), "recordings")
+            tuned = self._center_freq + self._offset_freq
+            path = self.dsp.start_recording(rec_dir, tuned, self._mod)
+            self.rec_btn.setText("■ STOP REC")
+            self._append_log(f"Recording started: {path}", False)
+        else:
+            path = self.dsp.stop_recording()
+            self.rec_btn.setText("● REC WAV")
+            if path:
+                self._append_log(f"Recording saved: {path}", False)
+
+    # ------------------------------------------------------------------
+    # Telemetry & Logging
+    # ------------------------------------------------------------------
+    def _on_smeter(self, level: float) -> None:
+        if level <= 0:
+            dbm = -130.0
+        else:
+            dbm = 10.0 * math.log10(level) - 30.0  # OpenWebRX approximate calibration
+        dbm = max(-130.0, min(-20.0, dbm))
+        # Classic S-unit table (S9 = -73 dBm, 6 dB per S-unit)
+        if dbm >= -73.0:
+            over = int(round(dbm + 73.0))
+            s_txt = f"S9+{over}" if over > 0 else "S9"
+        else:
+            s_val = max(0, min(9, int(round(9 + (dbm + 73.0) / 6.0))))
+            s_txt = f"S{s_val}"
+        self.smeter_lbl.setText(f"{s_txt} ({dbm:.0f} dB)")
+        self.smeter_bar.setValue(int(dbm))
+
+    def _on_cpu(self, val: float) -> None:
+        self._server_cpu = val * 100.0 if val <= 1.0 else val
+        self._update_srv_status()
+
+    def _on_temp(self, val: float) -> None:
+        self._server_temp = val
+        self._update_srv_status()
+
+    def _on_clients(self, val: int) -> None:
+        self._server_clients = val
+        self._update_srv_status()
+
+    def _on_net_kbps(self, kbps: float) -> None:
+        self._net_kbps = kbps
+        self.st_net.setText(f"Net: {kbps:.1f} kbps")
+
+    def _update_srv_status(self) -> None:
+        self.st_srv.setText(
+            f"Pi CPU: {self._server_cpu:.0f}% / {self._server_temp:.0f}°C | Clients: {self._server_clients}"
+        )
+
+    def _refresh_telemetry(self) -> None:
+        t = self.dsp.get_telemetry()
+        pct = int(min(100, (t.buffer_ms / max(1.0, t.target_ms)) * 100.0))
+        self.buf_fill_bar.setValue(pct)
+        state = "buffering..." if t.rebuffering else f"AGC {t.agc_gain_db:+.1f} dB"
+        self.buf_fill_bar.setFormat(f"Buffer: {t.buffer_ms:.0f} / {t.target_ms:.0f} ms ({state})")
+
+        cwt = self.dsp.cw.get_telemetry()
+        if self.digi_panel.is_any_enabled():
+            self.notch_badge.setText("Digi bypass")
+            self.notch_badge.setStyleSheet("color: #38bdf8; font-size: 8pt;")
+        elif self._mod == "cw" or cwt.enabled:
+            self.notch_badge.setText("CW bypass")
+            self.notch_badge.setStyleSheet("color: #4ade80; font-size: 8pt;")
+        elif t.notch_count > 0:
+            self.notch_badge.setText(f"{t.notch_count} notched")
+            self.notch_badge.setStyleSheet("color: #facc15; font-size: 8pt; font-weight: 600;")
+        else:
+            self.notch_badge.setText("0 tones")
+            self.notch_badge.setStyleSheet("color: #94a3b8; font-size: 8pt;")
+
+        self.st_audio.setText(
+            f"Buf: {t.buffer_ms:.0f} ms | Underruns: {t.underruns} | In: {t.input_rate // 1000}k→48k"
+        )
+
+        # Refresh CW decoder live status
+        if cwt.enabled:
+            self.cw_wpm_lbl.setText(f"{cwt.wpm:.0f} WPM")
+            self.cw_pitch_lbl.setText(f"{cwt.pitch_hz:.0f} Hz")
+            self.cw_sym_lbl.setText(cwt.pending_symbols)
+            if cwt.key_down:
+                self.cw_led.setStyleSheet("color: #22c55e; font-size: 13pt; border: none;")
+            else:
+                self.cw_led.setStyleSheet("color: #334155; font-size: 13pt; border: none;")
+        else:
+            self.cw_led.setStyleSheet("color: #334155; font-size: 13pt; border: none;")
+            self.cw_sym_lbl.setText("")
+
+        # Refresh FT8/WSJT UTC cycle progress bar
+        if self.ft8_panel.isVisible():
+            wsjt_key = self._secondary_mod if self._secondary_mod in WSJT_MODES else (self.ft8_mode_combo.currentData() or "ft8")
+            cycle_s = WSJT_MODES.get(str(wsjt_key), (100, 3000, 15.0))[2]
+            now_s = datetime.now(timezone.utc).timestamp()
+            pos = now_s % cycle_s
+            self.ft8_cycle_bar.setRange(0, int(cycle_s * 10))
+            self.ft8_cycle_bar.setValue(int(pos * 10))
+            self.ft8_cycle_bar.setFormat(f"UTC {pos:.1f} / {cycle_s:g}s")
+
+        if self.digi_panel.isVisible():
+            self.digi_panel.refresh_telemetry()
+
+    def _on_ft8_panel_toggled(self, visible: bool) -> None:
+        self.ft8_panel.setVisible(visible)
+        if not visible and self._secondary_mod:
+            # Stop server WSJT-X decoder when closing panel to save Pi CPU
+            self.ft8_enable_chk.setChecked(False)
+
+    def _on_ft8_enabled_toggled(self, enabled: bool) -> None:
+        if enabled:
+            mode = self.ft8_mode_combo.currentData() or "ft8"
+            self._activate_wsjt_mode(mode)
+        else:
+            self._secondary_mod = False
+            self._update_tuning_ui()
+            self._push_demod_to_server()
+
+    def _on_ft8_mode_changed(self, _idx: int) -> None:
+        if self.ft8_enable_chk.isChecked():
+            mode = self.ft8_mode_combo.currentData() or "ft8"
+            self._activate_wsjt_mode(mode)
+
+    def _activate_wsjt_mode(self, mode_key: str) -> None:
+        lo, hi, _ = WSJT_MODES.get(mode_key, (100, 3000, 15.0))
+        self._mod = "usb"
+        self._secondary_mod = mode_key
+        self._low_cut = lo
+        self._high_cut = hi
+        self._squelch = -150
+        self.sq_slider.blockSignals(True)
+        self.sq_slider.setValue(-150)
+        self.sq_lbl.setText("OFF")
+        self.sq_slider.blockSignals(False)
+        self.ft8_enable_chk.blockSignals(True)
+        self.ft8_enable_chk.setChecked(True)
+        self.ft8_enable_chk.blockSignals(False)
+        self._update_tuning_ui()
+        self._push_demod_to_server()
+        if not self._dsp_started:
+            self._dsp_started = True
+            self.client.start_dsp()
+
+    def _jump_ft8_band(self, freq_hz: int, profile_hint: str) -> None:
+        """Select matching HAM profile if present and tune directly to FT8 dial frequency."""
+        self.ft8_toggle_btn.setChecked(True)
+        idx_ft8 = self.ft8_mode_combo.findData("ft8")
+        if idx_ft8 >= 0:
+            self.ft8_mode_combo.setCurrentIndex(idx_ft8)
+
+        # Look for matching band profile in profile_combo (works with both "HAM 40m" and unified "5.8-7.8 MHz (49m / 40m / 41m)")
+        target_pid = None
+        hint = profile_hint.lower()
+        for i in range(self.profile_combo.count()):
+            name = self.profile_combo.itemText(i).lower()
+            if hint in name and f"{hint} sw" not in name:
+                target_pid = self.profile_combo.itemData(i)
+                break
+
+        if target_pid and target_pid != self._current_profile_id:
+            self._pending_ft8_freq = freq_hz
+            self.client.select_profile(target_pid)
+        else:
+            self._tune_to_frequency(freq_hz)
+            self._activate_wsjt_mode("ft8")
+
+    def _on_secondary_demod(self, data: dict) -> None:
+        mode = str(data.get("mode", "")).upper()
+        if mode not in ("FT8", "FT4", "WSPR", "JT65", "JT9", "FST4", "FST4W", "Q65"):
+            return
+
+        ts_ms = data.get("timestamp")
+        if ts_ms:
+            utc_str = datetime.fromtimestamp(ts_ms / 1000.0, tz=timezone.utc).strftime("%H:%M:%S")
+        else:
+            utc_str = datetime.now(timezone.utc).strftime("%H:%M:%S")
+
+        db_val = data.get("db")
+        dt_val = data.get("dt")
+        freq_hz = data.get("freq")
+        msg = str(data.get("msg", "")).strip()
+        grid = str(data.get("locator", "")).strip()
+        country = str(data.get("country", "")).strip()
+
+        dist_str = grid
+        if grid and self._rx_gps is not None:
+            ll = _grid_to_latlon(grid)
+            if ll is not None:
+                km = _haversine_km(self._rx_gps[0], self._rx_gps[1], ll[0], ll[1])
+                dist_str = f"{grid} ({km} km)"
+
+        db_str = f"{float(db_val):+.0f}" if db_val is not None else ""
+        dt_str = f"{float(dt_val):+.1f}" if dt_val is not None else ""
+        freq_str = f"{float(freq_hz) / 1e6:.6f}" if freq_hz else ""
+
+        row = self.ft8_table.rowCount()
+        # Keep table snappy (cap at 500 newest decodes)
+        if row >= 500:
+            self.ft8_table.removeRow(0)
+            row = self.ft8_table.rowCount()
+        self.ft8_table.insertRow(row)
+
+        is_cq = msg.startswith("CQ ")
+        vals = [utc_str, mode, db_str, dt_str, freq_str, msg, dist_str, country]
+        for col, txt in enumerate(vals):
+            item = QTableWidgetItem(txt)
+            if col in (0, 1, 2, 3, 4):
+                item.setTextAlignment(Qt.AlignCenter)
+            if is_cq:
+                item.setBackground(QBrush(QColor(22, 83, 45, 190)))
+                item.setForeground(QBrush(QColor(240, 253, 244)))
+            elif col == 2 and db_val is not None:
+                item.setForeground(QBrush(QColor(74, 222, 128) if float(db_val) >= -10 else QColor(250, 204, 21)))
+            self.ft8_table.setItem(row, col, item)
+
+        if self.ft8_cq_only_chk.isChecked() and not is_cq:
+            self.ft8_table.setRowHidden(row, True)
+
+        self.ft8_count_lbl.setText(f"{self.ft8_table.rowCount()} decodes")
+        self.ft8_table.scrollToBottom()
+
+    def _filter_ft8_rows(self, cq_only: bool) -> None:
+        for r in range(self.ft8_table.rowCount()):
+            item = self.ft8_table.item(r, 5)
+            is_cq = bool(item and item.text().startswith("CQ "))
+            self.ft8_table.setRowHidden(r, cq_only and not is_cq)
+
+    def _clear_ft8_table(self) -> None:
+        self.ft8_table.setRowCount(0)
+        self.ft8_count_lbl.setText("0 decodes")
+
+    def _on_cw_panel_toggled(self, visible: bool) -> None:
+        self.cw_panel.setVisible(visible)
+        if visible and not self.cw_enable_chk.isChecked():
+            self.cw_enable_chk.setChecked(True)
+
+    def _on_cw_enabled_toggled(self, enabled: bool) -> None:
+        self.dsp.cw.set_enabled(enabled)
+        self.dsp.update_params(
+            cw_mode_active=(
+                self._mod == "cw"
+                or enabled
+                or bool(self._secondary_mod)
+                or self.digi_panel.is_any_enabled()
+            )
+        )
+        if enabled:
+            self.notch_badge.setText("CW bypass")
+            self.notch_badge.setStyleSheet("color: #4ade80; font-size: 8pt;")
+
+    def _on_digi_panel_toggled(self, visible: bool) -> None:
+        self.digi_panel.setVisible(visible)
+        if not visible:
+            self.digi_panel.stop_all()
+
+    def _on_digi_active_changed(self, active: bool) -> None:
+        self.dsp.update_params(
+            cw_mode_active=(
+                self._mod == "cw"
+                or self.cw_enable_chk.isChecked()
+                or bool(self._secondary_mod)
+                or active
+            )
+        )
+
+    def _find_profile_for_freq(self, freq_hz: int) -> Optional[str]:
+        """Match a frequency against unified profile names like '3.8-5.8 MHz (...)'."""
+        f_mhz = freq_hz / 1e6
+        best_pid: Optional[str] = None
+        best_margin = -1.0
+        for i in range(self.profile_combo.count()):
+            name = self.profile_combo.itemText(i)
+            m = re.search(r"(\d+(?:\.\d+)?)\s*[-–]\s*(\d+(?:\.\d+)?)\s*mhz", name, re.IGNORECASE)
+            if m:
+                lo = float(m.group(1))
+                hi = float(m.group(2))
+                if lo <= f_mhz <= hi:
+                    # Prefer profile where frequency is closest to center (best margin from edges)
+                    margin = min(f_mhz - lo, hi - f_mhz)
+                    if margin > best_margin:
+                        best_margin = margin
+                        best_pid = self.profile_combo.itemData(i)
+        return best_pid
+
+    def _on_digi_tune_requested(self, freq_hz: int, mod: str, low_cut: int, high_cut: int) -> None:
+        half = self._bandwidth // 2
+        if abs(freq_hz - self._center_freq) <= half - 20000:
+            self._apply_digi_tune(freq_hz, mod, low_cut, high_cut)
+            return
+        target_pid = self._find_profile_for_freq(freq_hz)
+        if target_pid and target_pid != self._current_profile_id:
+            self._pending_digi_tune = (freq_hz, mod, low_cut, high_cut)
+            self.client.select_profile(target_pid)
+        else:
+            self._apply_digi_tune(freq_hz, mod, low_cut, high_cut)
+
+    def _apply_digi_tune(self, freq_hz: int, mod: str, low_cut: int, high_cut: int) -> None:
+        self._secondary_mod = False
+        self.ft8_enable_chk.blockSignals(True)
+        self.ft8_enable_chk.setChecked(False)
+        self.ft8_enable_chk.blockSignals(False)
+        if self.ft8_toggle_btn.isChecked():
+            self.ft8_toggle_btn.setChecked(False)
+
+        self._mod = mod
+        self._low_cut = low_cut
+        self._high_cut = high_cut
+        self._squelch = -150
+        self.sq_slider.blockSignals(True)
+        self.sq_slider.setValue(-150)
+        self.sq_lbl.setText("OFF")
+        self.sq_slider.blockSignals(False)
+
+        half = self._bandwidth // 2
+        off = int(freq_hz - self._center_freq)
+        if abs(off) <= half:
+            self._offset_freq = off
+        else:
+            self._center_freq = int(freq_hz)
+            self._offset_freq = 0
+            self.client.set_center_frequency(self._center_freq)
+
+        self._update_tuning_ui()
+        self._push_demod_to_server()
+        if not self._dsp_started:
+            self._dsp_started = True
+            self.client.start_dsp()
+        self._append_log(
+            f"Digi preset tuned: {freq_hz / 1e3:.1f} kHz {mod.upper()} ({low_cut}..{high_cut} Hz)",
+            False,
+        )
+
+    def _on_cw_auto_pitch_toggled(self, auto: bool) -> None:
+        self.cw_pitch_slider.setEnabled(not auto)
+        self.dsp.cw.set_auto_pitch(auto)
+
+    def _on_cw_pitch_changed(self, hz: int) -> None:
+        self.cw_pitch_lbl.setText(f"{hz} Hz")
+        self.dsp.cw.set_pitch(float(hz))
+
+    def _on_cw_sq_changed(self, val: int) -> None:
+        db = val / 10.0
+        self.cw_sq_lbl.setText(f"{db:.1f} dB")
+        self.dsp.cw.set_squelch_db(db)
+
+    def _on_cw_text_received(self, text: str) -> None:
+        self.cw_text.moveCursor(QTextCursor.End)
+        self.cw_text.insertPlainText(text)
+        self.cw_text.moveCursor(QTextCursor.End)
+
+    def _append_log(self, msg: str, is_error: bool) -> None:
+        prefix = "[ERR] " if is_error else "[INFO] "
+        self.log_box.appendPlainText(prefix + msg)
+        if is_error:
+            self.log_toggle_btn.setChecked(True)
+
+    def closeEvent(self, event) -> None:
+        self._save_config()
+        self.digi_panel.stop_all()
+        self._telem_timer.stop()
+        self.client.disconnect_from()
+        self.dsp.stop()
+        super().closeEvent(event)
