@@ -21,7 +21,7 @@ import numpy as np
 import sounddevice as sd
 
 from .cw_decoder import CWDecoder, CWTelemetry
-from .decoders import NavtexDecoder, PskDecoder, RttyDecoder, SstvDecoder, WefaxDecoder
+from .decoders import AprsDecoder, DscDecoder, NavtexDecoder, PskDecoder, RttyDecoder, SstvDecoder, WefaxDecoder
 from .filters import butter_sos, fir_filter_stateful, firwin_lowpass, sos_filter_stateful
 
 
@@ -359,6 +359,8 @@ class AudioDSPEngine:
         self.rtty = RttyDecoder(12000)
         self.navtex = NavtexDecoder(12000)
         self.psk = PskDecoder(12000)
+        self.aprs = AprsDecoder(12000)
+        self.dsc = DscDecoder(12000)
 
         self._sos_bp: Optional[np.ndarray] = None
         self._zi_bp_l: Optional[np.ndarray] = None
@@ -658,6 +660,8 @@ class AudioDSPEngine:
             self.rtty.process(left, rate)
             self.navtex.process(left, rate)
             self.psk.process(left, rate)
+            self.aprs.process(left, rate)
+            self.dsc.process(left, rate)
 
             # 2. Spectral MMSE-STSA NR + Auto-Notch
             left = self._spectral_l.process(left, params)

@@ -65,7 +65,32 @@ WSJT_MODES: dict[str, tuple[int, int, float]] = {
     "wspr": (1350, 1650, 120.0),
     "jt65": (100, 3000, 60.0),
     "jt9": (100, 3000, 60.0),
+    "fst4": (100, 3000, 60.0),
+    "fst4w": (1350, 1650, 120.0),
+    "q65": (100, 3000, 60.0),
 }
+
+CORE_ANALOG_MODES: frozenset[str] = frozenset(
+    {"sam", "am", "lsb", "usb", "cw", "nfm", "wfm", "bcfm", "iq", "empty"}
+)
+
+# Modes already decoded 100% locally on the PC (omitted from Server Decoders to keep server load low)
+LOCAL_COVERED_MODES: frozenset[str] = frozenset(
+    {
+        "cwdecoder",
+        "sstv",
+        "fax",
+        "rtty170",
+        "rtty450",
+        "rtty85",
+        "sitorb",
+        "navtex",
+        "bpsk31",
+        "bpsk63",
+        "dsc",
+        "audio",
+    }
+)
 
 FT8_BAND_PRESETS: list[tuple[str, int, str]] = [
     ("80m", 3573000, "80m"),
@@ -325,6 +350,8 @@ class MainWindow(QMainWindow):
         self._tuning_step = 1000
         self._current_profile_id = ""
         self._updating_profiles = False
+        self._server_modes: dict[str, dict] = {}
+        self._updating_modes = False
         self._server_cpu = 0.0
         self._server_temp = 0.0
         self._server_clients = 0
@@ -443,9 +470,9 @@ class MainWindow(QMainWindow):
 
         self.web_settings_btn = QPushButton("Web Settings")
         self.web_settings_btn.setToolTip("Open OpenWebRX+ Settings in your web browser")
-        self.ft8_toggle_btn = QPushButton("FT8 / WSJT")
+        self.ft8_toggle_btn = QPushButton("Server Dec")
         self.ft8_toggle_btn.setCheckable(True)
-        self.ft8_toggle_btn.setToolTip("Show/Hide FT8 / FT4 / WSPR Decoder table (Pi WSJT-X 2.7)")
+        self.ft8_toggle_btn.setToolTip("Show/Hide Server-Side Decoders (only modes available on the connected server)")
         self.map_btn = QPushButton("Map")
         self.map_btn.setToolTip("Open OpenWebRX+ Receiver Map (<server>/map) in your web browser")
         self.cw_toggle_btn = QPushButton("CW Dec")
@@ -584,11 +611,11 @@ class MainWindow(QMainWindow):
         ft8_bar = QHBoxLayout()
         ft8_bar.setSpacing(6)
 
-        self.ft8_enable_chk = QCheckBox("WSJT Decode:")
+        self.ft8_enable_chk = QCheckBox("Server Decode:")
         self.ft8_enable_chk.setStyleSheet("font-weight: 600; color: #38bdf8; border: none;")
 
         self.ft8_mode_combo = QComboBox()
-        self.ft8_mode_combo.setFixedWidth(74)
+        self.ft8_mode_combo.setMinimumWidth(120)
         self.ft8_mode_combo.setItemDelegate(_HighlightComboDelegate(self.ft8_mode_combo))
         for mk in ("ft8", "ft4", "wspr", "jt65", "jt9"):
             self.ft8_mode_combo.addItem(mk.upper(), mk)
@@ -754,6 +781,34 @@ class MainWindow(QMainWindow):
             self.mode_buttons[m_key] = btn
             mode_grid.addWidget(btn, idx // 4, idx % 4)
         rxl.addLayout(mode_grid)
+
+        # Dynamic Server Digital Voice & Broadcast Selector (DMR, D-STAR, YSF, NXDN, P25, M17, FreeDV, DRM, DAB...)
+        self.dv_row_widget = QWidget()
+        dv_lay = QVBoxLayout(self.dv_row_widget)
+        dv_lay.setContentsMargins(0, 2, 0, 0)
+        dv_lay.setSpacing(4)
+        dv_top = QHBoxLayout()
+        dv_top.setContentsMargins(0, 0, 0, 0)
+        dv_top.setSpacing(6)
+        dv_top.addWidget(QLabel("Digital Voice:"))
+        self.dv_combo = QComboBox()
+        self.dv_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.dv_combo.setMinimumContentsLength(14)
+        self.dv_combo.setItemDelegate(_HighlightComboDelegate(self.dv_combo))
+        self.dv_combo.addItem("— Analog —", "")
+        dv_top.addWidget(self.dv_combo, 1)
+        dv_lay.addLayout(dv_top)
+
+        self.meta_lbl = QLabel("")
+        self.meta_lbl.setWordWrap(True)
+        self.meta_lbl.setVisible(False)
+        self.meta_lbl.setStyleSheet(
+            "background-color: #0b1220; color: #7dd3fc; border: 1px solid #1e3a5f; "
+            "border-radius: 4px; padding: 4px 6px; font-family: Consolas; font-size: 8.5pt;"
+        )
+        dv_lay.addWidget(self.meta_lbl)
+        self.dv_row_widget.setVisible(False)
+        rxl.addWidget(self.dv_row_widget)
 
         # Passband Presets & Readout
         pb_row = QHBoxLayout()
@@ -1067,6 +1122,8 @@ class MainWindow(QMainWindow):
         self.client.receiver_details.connect(self._on_receiver_details)
         self.client.config_received.connect(self._on_config_received)
         self.client.profiles_received.connect(self._on_profiles_received)
+        self.client.modes_received.connect(self._on_modes_received)
+        self.client.metadata_received.connect(self._on_metadata_received)
         self.client.bookmarks_received.connect(self.waterfall.set_bookmarks)
         self.client.smeter_received.connect(self._on_smeter)
         self.client.cpu_received.connect(self._on_cpu)
@@ -1095,6 +1152,7 @@ class MainWindow(QMainWindow):
         self.step_up_btn.customContextMenuRequested.connect(lambda _: self._sidestep_center(1))
 
         self.profile_combo.currentIndexChanged.connect(self._on_profile_selected)
+        self.dv_combo.currentIndexChanged.connect(self._on_dv_mode_selected)
         self.step_combo.currentIndexChanged.connect(self._on_step_changed)
         self.rec_btn.toggled.connect(self._on_rec_toggled)
 
@@ -1329,6 +1387,145 @@ class MainWindow(QMainWindow):
         if pid and pid != self._current_profile_id:
             self.client.select_profile(pid)
 
+    def _on_modes_received(self, modes: list) -> None:
+        """Dynamically populate Digital Voice & Server Decoders from connected server's available modes."""
+        self._server_modes.clear()
+        dv_modes: list[tuple[str, str]] = []
+        srv_digimodes: list[tuple[str, str]] = []
+
+        for m in modes:
+            if not isinstance(m, dict):
+                continue
+            mod_key = str(m.get("modulation", "")).strip().lower()
+            name = str(m.get("name", mod_key.upper())).strip()
+            mtype = str(m.get("type", "analog")).lower()
+            if not mod_key:
+                continue
+            self._server_modes[mod_key] = m
+            if mtype == "analog":
+                if mod_key not in CORE_ANALOG_MODES:
+                    dv_modes.append((mod_key, name))
+            elif mtype == "digimode":
+                if mod_key not in LOCAL_COVERED_MODES:
+                    srv_digimodes.append((mod_key, name))
+
+        self._updating_modes = True
+        try:
+            # 1. Digital Voice & Broadcast dropdown (only modes available on this server)
+            prev_dv = self.dv_combo.currentData()
+            self.dv_combo.clear()
+            self.dv_combo.addItem("— Analog —", "")
+            for mk, name in dv_modes:
+                self.dv_combo.addItem(name, mk)
+            if prev_dv:
+                idx = self.dv_combo.findData(prev_dv)
+                if idx >= 0:
+                    self.dv_combo.setCurrentIndex(idx)
+            self.dv_row_widget.setVisible(len(dv_modes) > 0)
+
+            # 2. Server Decoders dropdown (only available server-side decoders, WSJT-X first)
+            prev_srv = self.ft8_mode_combo.currentData()
+            self.ft8_mode_combo.clear()
+            wsjt_order = ["ft8", "ft4", "wspr", "jt65", "jt9", "fst4", "fst4w", "q65", "js8", "msk144"]
+            srv_digimodes.sort(
+                key=lambda item: (0, wsjt_order.index(item[0])) if item[0] in wsjt_order else (1, item[1].lower())
+            )
+            for mk, name in srv_digimodes:
+                self.ft8_mode_combo.addItem(name, mk)
+            if prev_srv:
+                idx = self.ft8_mode_combo.findData(prev_srv)
+                if idx >= 0:
+                    self.ft8_mode_combo.setCurrentIndex(idx)
+            self.ft8_toggle_btn.setEnabled(len(srv_digimodes) > 0)
+            self.mode_buttons["ft8"].setEnabled("ft8" in self._server_modes or len(srv_digimodes) > 0)
+        finally:
+            self._updating_modes = False
+
+        self._append_log(
+            f"Server modes: {len(dv_modes)} digital voice/broadcast, {len(srv_digimodes)} server decoders",
+            False,
+        )
+
+    def _on_dv_mode_selected(self, idx: int) -> None:
+        if self._updating_modes or idx < 0:
+            return
+        dv_key = str(self.dv_combo.itemData(idx) or "")
+        if not dv_key:
+            # Back to analog if user picks "— Analog —"
+            if self._mod not in CORE_ANALOG_MODES:
+                self._select_mode("nfm")
+            return
+
+        # Close mutually exclusive decoder panels
+        if self.cw_toggle_btn.isChecked():
+            self.cw_toggle_btn.setChecked(False)
+        if self.digi_toggle_btn.isChecked():
+            self.digi_toggle_btn.setChecked(False)
+        if self.ft8_toggle_btn.isChecked():
+            self.ft8_toggle_btn.setChecked(False)
+
+        self._secondary_mod = False
+        self._mod = dv_key
+        info = self._server_modes.get(dv_key, {})
+        bp = info.get("bandpass")
+        if isinstance(bp, dict) and "low_cut" in bp and "high_cut" in bp:
+            self._low_cut = int(bp["low_cut"])
+            self._high_cut = int(bp["high_cut"])
+        else:
+            self._low_cut, self._high_cut = (-6250, 6250)
+
+        if info.get("squelch") is False:
+            self._squelch = -150
+            self.sq_slider.blockSignals(True)
+            self.sq_slider.setValue(-150)
+            self.sq_lbl.setText("OFF")
+            self.sq_slider.blockSignals(False)
+
+        self.meta_lbl.setText(f"{info.get('name', dv_key.upper())}: waiting for signal...")
+        self.meta_lbl.setVisible(True)
+        self._update_tuning_ui()
+        self._push_demod_to_server()
+
+    def _on_metadata_received(self, meta: dict) -> None:
+        """Render live Digital Voice / DRM / DAB metadata from OpenWebRX+."""
+        if not meta:
+            return
+        proto = str(meta.get("protocol", self._mod)).upper()
+        parts: list[str] = [proto]
+
+        if meta.get("sync"):
+            parts.append(f"[{meta['sync']}]")
+        if meta.get("slot") is not None:
+            parts.append(f"TS{meta['slot']}")
+        if meta.get("cc") is not None:
+            parts.append(f"CC{meta['cc']}")
+
+        src = meta.get("callsign") or meta.get("ourcall") or meta.get("source")
+        dst = meta.get("target") or meta.get("yourcall")
+        if src and dst:
+            parts.append(f"{src} → {dst}")
+        elif src:
+            parts.append(str(src))
+        if meta.get("name"):
+            parts.append(f"({meta['name']})")
+        if meta.get("service"):
+            parts.append(str(meta["service"]))
+        if meta.get("text"):
+            parts.append(str(meta["text"])[:60])
+        if meta.get("snr") is not None:
+            try:
+                parts.append(f"SNR {float(meta['snr']):.1f} dB")
+            except (TypeError, ValueError):
+                pass
+        if meta.get("lat") is not None and meta.get("lon") is not None:
+            try:
+                parts.append(f"GPS {float(meta['lat']):.3f},{float(meta['lon']):.3f}")
+            except (TypeError, ValueError):
+                pass
+
+        self.meta_lbl.setText(" | ".join(parts))
+        self.meta_lbl.setVisible(True)
+
     # ------------------------------------------------------------------
     # Tuning & Demodulation
     # ------------------------------------------------------------------
@@ -1348,16 +1545,33 @@ class MainWindow(QMainWindow):
         for mk, btn in self.mode_buttons.items():
             btn.blockSignals(True)
             if mk == "ft8":
-                btn.setChecked(bool(self._secondary_mod in WSJT_MODES))
+                btn.setChecked(bool(self._secondary_mod))
             else:
-                btn.setChecked(mk == self._mod and not (self._secondary_mod in WSJT_MODES))
+                btn.setChecked(mk == self._mod and not self._secondary_mod)
             btn.blockSignals(False)
+
+        is_dv = self._mod not in CORE_ANALOG_MODES
+        if hasattr(self, "dv_combo"):
+            self._updating_modes = True
+            try:
+                if is_dv:
+                    idx = self.dv_combo.findData(self._mod)
+                    if idx >= 0:
+                        self.dv_combo.setCurrentIndex(idx)
+                else:
+                    self.dv_combo.setCurrentIndex(0)
+            finally:
+                self._updating_modes = False
+            self.meta_lbl.setVisible(is_dv)
+            if is_dv and not self.meta_lbl.text():
+                self.meta_lbl.setText(f"{self._mod.upper()}: waiting for signal...")
 
         self.pb_lbl.setText(self._format_pb_label(self._low_cut, self._high_cut))
         self.waterfall.set_demod(self._offset_freq, self._low_cut, self._high_cut)
         self.dsp.update_params(
             cw_mode_active=(
                 self._mod == "cw"
+                or is_dv
                 or self.cw_enable_chk.isChecked()
                 or bool(self._secondary_mod)
                 or self.digi_panel.is_any_enabled()
@@ -1483,7 +1697,8 @@ class MainWindow(QMainWindow):
     def _on_bookmark_clicked(self, bm: dict) -> None:
         freq = int(bm.get("frequency", 0))
         mod = str(bm.get("modulation", "")).lower()
-        if mod in WSJT_MODES:
+        srv_info = self._server_modes.get(mod)
+        if mod in WSJT_MODES or (srv_info and srv_info.get("type") == "digimode" and mod not in LOCAL_COVERED_MODES):
             self.ft8_toggle_btn.setChecked(True)
             idx = self.ft8_mode_combo.findData(mod)
             if idx >= 0:
@@ -1493,6 +1708,15 @@ class MainWindow(QMainWindow):
             self._activate_wsjt_mode(mod)
             self._append_log(f"Tuned {mod.upper()} bookmark: {bm.get('name', '')} ({freq / 1e3:.1f} kHz)", False)
             return
+
+        if srv_info and srv_info.get("type") == "analog" and mod not in CORE_ANALOG_MODES:
+            idx = self.dv_combo.findData(mod)
+            if idx >= 0:
+                self.dv_combo.setCurrentIndex(idx)
+                if freq > 0:
+                    self._tune_to_frequency(freq)
+                self._append_log(f"Tuned {mod.upper()} bookmark: {bm.get('name', '')} ({freq / 1e3:.1f} kHz)", False)
+                return
 
         if mod in MODE_DEFAULTS:
             self._secondary_mod = False
@@ -1679,15 +1903,19 @@ class MainWindow(QMainWindow):
             self.cw_led.setStyleSheet("color: #334155; font-size: 13pt; border: none;")
             self.cw_sym_lbl.setText("")
 
-        # Refresh FT8/WSJT UTC cycle progress bar
+        # Refresh FT8/WSJT UTC cycle progress bar (hidden for non-timed server decoders)
         if self.ft8_panel.isVisible():
-            wsjt_key = self._secondary_mod if self._secondary_mod in WSJT_MODES else (self.ft8_mode_combo.currentData() or "ft8")
-            cycle_s = WSJT_MODES.get(str(wsjt_key), (100, 3000, 15.0))[2]
-            now_s = datetime.now(timezone.utc).timestamp()
-            pos = now_s % cycle_s
-            self.ft8_cycle_bar.setRange(0, int(cycle_s * 10))
-            self.ft8_cycle_bar.setValue(int(pos * 10))
-            self.ft8_cycle_bar.setFormat(f"UTC {pos:.1f} / {cycle_s:g}s")
+            srv_key = str(self._secondary_mod or self.ft8_mode_combo.currentData() or "ft8").lower()
+            if srv_key in WSJT_MODES:
+                self.ft8_cycle_bar.setVisible(True)
+                cycle_s = WSJT_MODES[srv_key][2]
+                now_s = datetime.now(timezone.utc).timestamp()
+                pos = now_s % cycle_s
+                self.ft8_cycle_bar.setRange(0, int(cycle_s * 10))
+                self.ft8_cycle_bar.setValue(int(pos * 10))
+                self.ft8_cycle_bar.setFormat(f"UTC {pos:.1f} / {cycle_s:g}s")
+            else:
+                self.ft8_cycle_bar.setVisible(False)
 
         if self.digi_panel.isVisible():
             self.digi_panel.refresh_telemetry()
@@ -1720,8 +1948,28 @@ class MainWindow(QMainWindow):
             self._activate_wsjt_mode(mode)
 
     def _activate_wsjt_mode(self, mode_key: str) -> None:
-        lo, hi, _ = WSJT_MODES.get(mode_key, (100, 3000, 15.0))
-        self._mod = "usb"
+        mode_key = str(mode_key).lower()
+        info = self._server_modes.get(mode_key, {})
+
+        # Pick underlying demodulator from server mode definition (usb / nfm / am / empty)
+        underlying = info.get("underlying")
+        if isinstance(underlying, list) and underlying:
+            u_mod = str(underlying[0]).lower()
+            self._mod = u_mod if u_mod else "usb"
+        else:
+            self._mod = "usb"
+
+        # Pick optimal passband from server mode definition or WSJT defaults
+        bp = info.get("bandpass")
+        if isinstance(bp, dict) and "low_cut" in bp and "high_cut" in bp:
+            lo, hi = int(bp["low_cut"]), int(bp["high_cut"])
+        elif mode_key in WSJT_MODES:
+            lo, hi, _ = WSJT_MODES[mode_key]
+        elif self._mod in MODE_DEFAULTS:
+            lo, hi = MODE_DEFAULTS[self._mod]
+        else:
+            lo, hi = (-4000, 4000)
+
         self._secondary_mod = mode_key
         self._low_cut = lo
         self._high_cut = hi
@@ -1763,20 +2011,36 @@ class MainWindow(QMainWindow):
             self._activate_wsjt_mode("ft8")
 
     def _on_secondary_demod(self, data: dict) -> None:
-        mode = str(data.get("mode", "")).upper()
-        if mode not in ("FT8", "FT4", "WSPR", "JT65", "JT9", "FST4", "FST4W", "Q65"):
+        mode = str(data.get("mode") or self._secondary_mod or "SERVER").upper()
+        if not mode:
             return
 
         ts_ms = data.get("timestamp")
         if ts_ms:
-            utc_str = datetime.fromtimestamp(ts_ms / 1000.0, tz=timezone.utc).strftime("%H:%M:%S")
+            try:
+                ts_val = float(ts_ms)
+                if ts_val > 1e11:
+                    ts_val /= 1000.0
+                utc_str = datetime.fromtimestamp(ts_val, tz=timezone.utc).strftime("%H:%M:%S")
+            except (TypeError, ValueError, OSError):
+                utc_str = datetime.now(timezone.utc).strftime("%H:%M:%S")
         else:
             utc_str = datetime.now(timezone.utc).strftime("%H:%M:%S")
 
-        db_val = data.get("db")
+        db_val = data.get("db") if data.get("db") is not None else data.get("snr")
         dt_val = data.get("dt")
         freq_hz = data.get("freq")
-        msg = str(data.get("msg", "")).strip()
+
+        # Build concise message string for both WSJT-X and general server decoders (HFDL, ACARS, AIS, ADS-B, APRS, POCSAG, Sonde, ISM...)
+        msg = str(data.get("msg") or data.get("text") or data.get("message") or "").strip()
+        if not msg:
+            parts: list[str] = []
+            for key in ("callsign", "source", "from", "flight", "mmsi", "icao", "address", "model", "id", "dst", "to", "comment"):
+                v = data.get(key)
+                if v not in (None, ""):
+                    parts.append(f"{key}={v}")
+            msg = " | ".join(parts) if parts else json.dumps(data, ensure_ascii=False)[:140]
+
         grid = str(data.get("locator", "")).strip()
         country = str(data.get("country", "")).strip()
 
@@ -1786,6 +2050,16 @@ class MainWindow(QMainWindow):
             if ll is not None:
                 km = _haversine_km(self._rx_gps[0], self._rx_gps[1], ll[0], ll[1])
                 dist_str = f"{grid} ({km} km)"
+        elif not dist_str and data.get("lat") is not None and data.get("lon") is not None:
+            try:
+                lat_f, lon_f = float(data["lat"]), float(data["lon"])
+                if self._rx_gps is not None:
+                    km = _haversine_km(self._rx_gps[0], self._rx_gps[1], lat_f, lon_f)
+                    dist_str = f"{lat_f:.2f},{lon_f:.2f} ({km} km)"
+                else:
+                    dist_str = f"{lat_f:.3f},{lon_f:.3f}"
+            except (TypeError, ValueError):
+                pass
 
         db_str = f"{float(db_val):+.0f}" if db_val is not None else ""
         dt_str = f"{float(dt_val):+.1f}" if dt_val is not None else ""

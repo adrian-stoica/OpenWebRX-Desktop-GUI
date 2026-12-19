@@ -50,6 +50,9 @@ class DigiModesPanel(QFrame):
     _navtex_text_sig = Signal(str)
     _navtex_status_sig = Signal(str)
     _psk_text_sig = Signal(str)
+    _aprs_pkt_sig = Signal(str)
+    _dsc_msg_sig = Signal(str)
+    _dsc_status_sig = Signal(str)
 
     WEFAX_MAX_LINES = 2400
 
@@ -101,6 +104,7 @@ class DigiModesPanel(QFrame):
         self.tabs.addTab(self._build_sstv_tab(), "SSTV")
         self.tabs.addTab(self._build_rtty_navtex_tab(), "RTTY / NAVTEX")
         self.tabs.addTab(self._build_psk_tab(), "PSK31 / PSK63")
+        self.tabs.addTab(self._build_aprs_dsc_tab(), "APRS / DSC")
         root.addWidget(self.tabs)
 
     @staticmethod
@@ -282,9 +286,10 @@ class DigiModesPanel(QFrame):
         self.fsk_mode_combo = QComboBox()
         self.fsk_mode_combo.addItem("RTTY 45.45 / 170 (HAM)", ("rtty", 45.45, 170.0))
         self.fsk_mode_combo.addItem("RTTY 50 / 450 (DDH47)", ("rtty", 50.0, 450.0))
+        self.fsk_mode_combo.addItem("RTTY 50 / 85 (DDH47 LW)", ("rtty", 50.0, 85.0))
         self.fsk_mode_combo.addItem("RTTY 50 / 850", ("rtty", 50.0, 850.0))
         self.fsk_mode_combo.addItem("NAVTEX 100 / 170 (FEC)", ("navtex", 100.0, 170.0))
-        self.fsk_mode_combo.setFixedWidth(168)
+        self.fsk_mode_combo.setFixedWidth(174)
 
         lbl_t = QLabel("Tone:")
         lbl_t.setStyleSheet("border: none;")
@@ -328,8 +333,9 @@ class DigiModesPanel(QFrame):
         lbl_pre.setStyleSheet("color: #94a3b8; font-size: 8pt; border: none;")
         r2.addWidget(lbl_pre)
         for lbl, mode_idx, tone_hz, rf_hz, bw, rev_flag in (
-            ("NAVTEX 518", 3, 1000, 518000, 450, False),
-            ("NAVTEX 490", 3, 1000, 490000, 450, False),
+            ("NAVTEX 518", 4, 1000, 518000, 450, False),
+            ("NAVTEX 490", 4, 1000, 490000, 450, False),
+            ("DDH47 147.3", 2, 1500, 147300, 350, True),
             ("DDH47 4583", 1, 1500, 4583000, 600, True),
             ("DDH47 7646", 1, 1500, 7646000, 600, True),
             ("DDH47 10100.8", 1, 1500, 10100800, 600, True),
@@ -435,6 +441,88 @@ class DigiModesPanel(QFrame):
         lay.addWidget(self.psk_text)
         return w
 
+    def _build_aprs_dsc_tab(self) -> QWidget:
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(6, 6, 6, 6)
+        lay.setSpacing(5)
+
+        r1 = QHBoxLayout()
+        r1.setSpacing(6)
+        self.pkt_enable_chk = QCheckBox("Enable")
+        self.pkt_enable_chk.setStyleSheet("font-weight: 700; color: #4ade80; border: none;")
+
+        self.pkt_mode_combo = QComboBox()
+        self.pkt_mode_combo.addItem("APRS / Packet 1200 (Bell 202)", "aprs")
+        self.pkt_mode_combo.addItem("Maritime DSC (100/170 FEC)", "dsc")
+        self.pkt_mode_combo.setFixedWidth(195)
+
+        lbl_dt = QLabel("DSC Tone:")
+        lbl_dt.setStyleSheet("border: none;")
+        self.dsc_tone_slider = QSlider(Qt.Horizontal)
+        self.dsc_tone_slider.setRange(800, 2200)
+        self.dsc_tone_slider.setValue(1700)
+        self.dsc_tone_slider.setFixedWidth(85)
+        self.dsc_tone_lbl = QLabel("1700 Hz")
+        self.dsc_tone_lbl.setFixedWidth(54)
+        self.dsc_tone_lbl.setStyleSheet("color: #7dd3fc; font-family: Consolas; border: none;")
+
+        self.dsc_rev_chk = QCheckBox("REV")
+        self.dsc_rev_chk.setStyleSheet("border: none;")
+
+        self.pkt_status_lbl = QLabel("")
+        self.pkt_status_lbl.setStyleSheet("color: #fde047; font-family: Consolas; font-size: 8pt; border: none;")
+
+        self.pkt_copy_btn = self._small_btn("Copy")
+        self.pkt_clear_btn = self._small_btn("Clear")
+
+        for item in (
+            self.pkt_enable_chk,
+            self.pkt_mode_combo,
+            lbl_dt,
+            self.dsc_tone_slider,
+            self.dsc_tone_lbl,
+            self.dsc_rev_chk,
+            self.pkt_status_lbl,
+        ):
+            r1.addWidget(item)
+        r1.addStretch()
+        r1.addWidget(self.pkt_copy_btn)
+        r1.addWidget(self.pkt_clear_btn)
+        lay.addLayout(r1)
+
+        r2 = QHBoxLayout()
+        r2.setSpacing(5)
+        lbl_pre = QLabel("Presets:")
+        lbl_pre.setStyleSheet("color: #94a3b8; font-size: 8pt; border: none;")
+        r2.addWidget(lbl_pre)
+        for lbl, kind, dial_hz, mod, lo, hi in (
+            ("APRS EU 144.800", "aprs", 144800000, "nfm", -5000, 5000),
+            ("ISS 145.825", "aprs", 145825000, "nfm", -5000, 5000),
+            ("DSC 2187.5", "dsc", 2187500 - 1700, "usb", 1200, 2200),
+            ("DSC 4207.5", "dsc", 4207500 - 1700, "usb", 1200, 2200),
+            ("DSC 8414.5", "dsc", 8414500 - 1700, "usb", 1200, 2200),
+            ("DSC 12577", "dsc", 12577000 - 1700, "usb", 1200, 2200),
+        ):
+            btn = self._small_btn(lbl)
+            btn.clicked.connect(
+                lambda _=False, k=kind, df=dial_hz, m=mod, l=lo, h=hi: self._preset_aprs_dsc(k, df, m, l, h)
+            )
+            r2.addWidget(btn)
+        r2.addStretch()
+        lay.addLayout(r2)
+
+        self.pkt_text = QPlainTextEdit()
+        self.pkt_text.setReadOnly(True)
+        self.pkt_text.setMinimumHeight(115)
+        self.pkt_text.setMaximumHeight(240)
+        self.pkt_text.setPlaceholderText("Decoded APRS / AX.25 (CRC-16 verified) or Maritime DSC messages appear here...")
+        self.pkt_text.setStyleSheet(
+            "QPlainTextEdit { background-color: #070b11; color: #4ade80; font-family: Consolas; font-size: 10pt; border: 1px solid #1e293b; padding: 4px; }"
+        )
+        lay.addWidget(self.pkt_text)
+        return w
+
     # ------------------------------------------------------------------
     # Signal Wiring
     # ------------------------------------------------------------------
@@ -449,6 +537,8 @@ class DigiModesPanel(QFrame):
         self.dsp.rtty.set_callback(self._rtty_text_sig.emit)
         self.dsp.navtex.set_callbacks(self._navtex_text_sig.emit, self._navtex_status_sig.emit)
         self.dsp.psk.set_callback(self._psk_text_sig.emit)
+        self.dsp.aprs.set_callback(self._aprs_pkt_sig.emit)
+        self.dsp.dsc.set_callbacks(self._dsc_msg_sig.emit, self._dsc_status_sig.emit)
 
         self._wefax_line_sig.connect(self._on_wefax_line)
         self._sstv_start_sig.connect(self._on_sstv_start)
@@ -458,6 +548,9 @@ class DigiModesPanel(QFrame):
         self._navtex_text_sig.connect(self._append_fsk_text)
         self._navtex_status_sig.connect(self.fsk_status_lbl.setText)
         self._psk_text_sig.connect(self._append_psk_text)
+        self._aprs_pkt_sig.connect(self._append_pkt_line)
+        self._dsc_msg_sig.connect(self._append_pkt_line)
+        self._dsc_status_sig.connect(self.pkt_status_lbl.setText)
 
         # Tab change stops previous tab's decoder to keep CPU minimal
         self.tabs.currentChanged.connect(self._on_tab_changed)
@@ -497,6 +590,14 @@ class DigiModesPanel(QFrame):
         self.psk_clear_btn.clicked.connect(self.psk_text.clear)
         self.psk_copy_btn.clicked.connect(lambda: QApplication.clipboard().setText(self.psk_text.toPlainText()))
 
+        # APRS / DSC controls
+        self.pkt_enable_chk.toggled.connect(self._sync_pkt_state)
+        self.pkt_mode_combo.currentIndexChanged.connect(self._sync_pkt_state)
+        self.dsc_tone_slider.valueChanged.connect(self._on_dsc_tone_changed)
+        self.dsc_rev_chk.toggled.connect(self._sync_pkt_state)
+        self.pkt_clear_btn.clicked.connect(self.pkt_text.clear)
+        self.pkt_copy_btn.clicked.connect(lambda: QApplication.clipboard().setText(self.pkt_text.toPlainText()))
+
     # ------------------------------------------------------------------
     # Public Helpers for MainWindow
     # ------------------------------------------------------------------
@@ -506,11 +607,18 @@ class DigiModesPanel(QFrame):
             or self.sstv_enable_chk.isChecked()
             or self.fsk_enable_chk.isChecked()
             or self.psk_enable_chk.isChecked()
+            or self.pkt_enable_chk.isChecked()
         )
 
     def stop_all(self) -> None:
         """Disable all local digital decoders (called when panel is closed)."""
-        for chk in (self.wefax_enable_chk, self.sstv_enable_chk, self.fsk_enable_chk, self.psk_enable_chk):
+        for chk in (
+            self.wefax_enable_chk,
+            self.sstv_enable_chk,
+            self.fsk_enable_chk,
+            self.psk_enable_chk,
+            self.pkt_enable_chk,
+        ):
             if chk.isChecked():
                 chk.setChecked(False)
         self.dsp.wefax.set_enabled(False)
@@ -518,6 +626,8 @@ class DigiModesPanel(QFrame):
         self.dsp.rtty.set_enabled(False)
         self.dsp.navtex.set_enabled(False)
         self.dsp.psk.set_enabled(False)
+        self.dsp.aprs.set_enabled(False)
+        self.dsp.dsc.set_enabled(False)
         self.active_changed.emit(False)
 
     def refresh_telemetry(self) -> None:
@@ -530,7 +640,13 @@ class DigiModesPanel(QFrame):
 
     def _on_tab_changed(self, idx: int) -> None:
         # Turn off decoders on non-active tabs to avoid wasted CPU
-        checks = [self.wefax_enable_chk, self.sstv_enable_chk, self.fsk_enable_chk, self.psk_enable_chk]
+        checks = [
+            self.wefax_enable_chk,
+            self.sstv_enable_chk,
+            self.fsk_enable_chk,
+            self.psk_enable_chk,
+            self.pkt_enable_chk,
+        ]
         for i, chk in enumerate(checks):
             if i != idx and chk.isChecked():
                 chk.setChecked(False)
@@ -736,3 +852,45 @@ class DigiModesPanel(QFrame):
         self.psk_text.moveCursor(QTextCursor.End)
         self.psk_text.insertPlainText(text)
         self.psk_text.moveCursor(QTextCursor.End)
+
+    # ------------------------------------------------------------------
+    # APRS / DSC Handlers
+    # ------------------------------------------------------------------
+    def _on_dsc_tone_changed(self, hz: int) -> None:
+        self.dsc_tone_lbl.setText(f"{hz} Hz")
+        self._sync_pkt_state()
+
+    def _sync_pkt_state(self) -> None:
+        enabled = self.pkt_enable_chk.isChecked()
+        kind = self.pkt_mode_combo.currentData()
+        is_dsc = (kind == "dsc")
+        self.dsc_tone_slider.setEnabled(is_dsc)
+        self.dsc_rev_chk.setEnabled(is_dsc)
+
+        if is_dsc:
+            self.dsp.aprs.set_enabled(False)
+            self.dsp.dsc.configure(center_hz=float(self.dsc_tone_slider.value()), reverse=self.dsc_rev_chk.isChecked())
+            self.dsp.dsc.set_enabled(enabled)
+            if enabled and not self.pkt_status_lbl.text():
+                self.pkt_status_lbl.setText("DSC waiting for phasing...")
+        else:
+            self.dsp.dsc.set_enabled(False)
+            self.dsp.aprs.set_enabled(enabled)
+            self.pkt_status_lbl.setText("APRS 1200 listening..." if enabled else "")
+
+        self.active_changed.emit(self.is_any_enabled())
+
+    def _preset_aprs_dsc(self, kind: str, dial_hz: int, mod: str, lo: int, hi: int) -> None:
+        self.tabs.setCurrentIndex(4)
+        idx = self.pkt_mode_combo.findData(kind)
+        if idx >= 0:
+            self.pkt_mode_combo.setCurrentIndex(idx)
+        if kind == "dsc":
+            self.dsc_tone_slider.setValue(1700)
+            self.dsc_rev_chk.setChecked(False)
+        self.pkt_enable_chk.setChecked(True)
+        self._sync_pkt_state()
+        self.tune_requested.emit(dial_hz, mod, lo, hi)
+
+    def _append_pkt_line(self, line: str) -> None:
+        self.pkt_text.appendPlainText(line)

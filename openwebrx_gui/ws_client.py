@@ -36,7 +36,8 @@ class OpenWebRXClient(QObject):
     temp_received = Signal(float)
     clients_received = Signal(int)
     fft_received = Signal(object)  # np.ndarray float32 dB
-    secondary_demod_received = Signal(dict)  # FT8/FT4/WSPR/JT65/JT9 decodes
+    metadata_received = Signal(dict)  # DMR/D-STAR/YSF/NXDN/P25/M17/DRM/DAB live metadata
+    secondary_demod_received = Signal(dict)  # Server-side digital decodes (WSJT-X, HFDL, AIS, ACARS, etc.)
     log_message = Signal(str, bool)  # (msg, is_error)
     anti_ban_notice = Signal(str)
     net_kbps = Signal(float)
@@ -381,8 +382,13 @@ class OpenWebRXClient(QObject):
                 self.clients_received.emit(int(val))
             except (TypeError, ValueError):
                 pass
-        elif msg_type == "secondary_demod" and isinstance(val, dict):
-            self.secondary_demod_received.emit(val)
+        elif msg_type == "metadata" and isinstance(val, dict):
+            self.metadata_received.emit(val)
+        elif msg_type == "secondary_demod":
+            if isinstance(val, dict):
+                self.secondary_demod_received.emit(val)
+            elif isinstance(val, str) and val.strip():
+                self.secondary_demod_received.emit({"mode": "SERVER", "msg": val.strip()})
         elif msg_type in ("sdr_error", "demodulator_error", "log_message"):
             self.log_message.emit(str(val), msg_type != "log_message")
         elif msg_type == "backoff":

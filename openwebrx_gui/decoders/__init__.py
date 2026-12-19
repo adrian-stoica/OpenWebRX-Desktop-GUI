@@ -1,9 +1,11 @@
 """Local PC-side digital mode decoders (pure NumPy, zero SciPy dependency)."""
 
-from .wefax import WefaxDecoder
-from .sstv import SstvDecoder
-from .rtty_navtex import RttyDecoder, NavtexDecoder
+from .aprs import AprsDecoder
+from .dsc import DscDecoder
 from .psk import PskDecoder
+from .rtty_navtex import NavtexDecoder, RttyDecoder
+from .sstv import SstvDecoder
+from .wefax import WefaxDecoder
 
 __all__ = [
     "WefaxDecoder",
@@ -11,4 +13,6 @@ __all__ = [
     "RttyDecoder",
     "NavtexDecoder",
     "PskDecoder",
+    "AprsDecoder",
+    "DscDecoder",
 ]

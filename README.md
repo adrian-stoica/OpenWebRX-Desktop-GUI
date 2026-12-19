@@ -8,7 +8,7 @@ Works with your own local OpenWebRX+ instance (e.g. `http://192.168.1.100:8073`)
 
 ### Receiver & Waterfall
 - **60 FPS waterfall & spectrum:** zero-copy raw FFT ring buffer (zoom, pan, colormap, and Min/Max dB update live across the full history), 6 colormaps, sub-pixel scroll and eased spectrum curve.
-- **Tuning & passband:** `SAM / AM / LSB / USB / CW / FT8 / FM / WFM`, draggable passband edges, bandwidth presets (`2.4k–6k`), direct frequency entry (`7.320` MHz or `4625` kHz), profile selector, S-meter, squelch, server telemetry, and a `Map` shortcut (`<server>/map`).
+- **Tuning & passband:** `SAM / AM / LSB / USB / CW / FT8 / FM / WFM`, dynamic **Digital Voice / Broadcast** selector (`DMR`, `D-STAR`, `YSF`, `NXDN`, `P25`, `M17`, `FreeDV`, `DRM`, `DAB` — shown only when supported by the connected server, with live `metadata` bar), draggable passband edges, bandwidth presets (`2.4k–6k`), direct frequency entry (`7.320` MHz or `4625` kHz), steps down to `10 Hz` including `3.125 / 6.25 / 12.5 kHz` (with PMR446 raster support), profile selector, S-meter, squelch, server telemetry, and a `Map` shortcut (`<server>/map`).
 - **EiBi & bandplan bookmarks:** clickable labels with station/distance tooltips.
 - **Anti-Ban Guard:** throttles rapid profile switches and reconnects to avoid triggering OpenWebRX+ bot bans on public or local servers.
 
@@ -23,10 +23,12 @@ Works with your own local OpenWebRX+ instance (e.g. `http://192.168.1.100:8073`)
   - **CW (Morse):** Auto-Pitch AFC (`400–1200 Hz`) and adaptive Auto-WPM (`5–50 WPM`).
   - **WEFAX (HF Weather FAX):** `120 / 60 LPM`, IOC 576, auto/manual phasing, slant correction, PNG export, DDH47 presets.
   - **SSTV:** VIS auto-detection + manual start (`Martin M1/M2`, `Scottie S1/S2`, `Robot 36`, `PD120`), live RGB, PNG export.
-  - **RTTY (Baudot ITA2):** `45.45/170`, `50/450` (DDH47), `50/850`, adjustable center tone and polarity (`REV`).
+  - **RTTY (Baudot ITA2):** `45.45/170`, `50/450` (DDH47), `50/85` (DDH47 LW `147.3 kHz`), `50/850`, adjustable center tone and polarity (`REV`).
   - **NAVTEX / SITOR-B:** `100 baud / 170 Hz`, CCIR-476 4-of-7 FEC with DX/RX interleaving (`518 / 490 kHz` presets).
   - **PSK31 / PSK63:** DBPSK with Auto-Pitch AFC, Early-Late clock recovery, and G3PLX Varicode.
-- **Server-side WSJT-X table (`FT8 / FT4 / WSPR / JT65 / JT9`):** UTC cycle bar, CQ filter, automatic grid-to-distance calculation, and band jump buttons.
+  - **APRS / Packet (1200 baud Bell 202 AFSK):** NRZI, HDLC unstuffing, CRC-16-CCITT AX.25 verification (`144.800` / `145.825 MHz` NFM).
+  - **Maritime DSC (ITU-R M.493):** `100 baud / 170 Hz` 10-bit self-checking FEC + ECC (`2187.5 / 4207.5 / 8414.5 / 12577 kHz` USB).
+- **Dynamic Server Decoders (`Server Dec`):** displays only server-side modes available on the connected OpenWebRX+ server (`FT8`, `FT4`, `WSPR`, `JT65`, `JT9`, `FST4`, `Q65`, `JS8Call`, `HFDL`, `ACARS`, `VDL2`, `ADS-B`, `AIS`, `POCSAG`, `Radiosonde`, `ISM`, `Meshtastic/LoRa`, `Skimmers`) with UTC cycle bar, CQ filter, and automatic grid/coordinate distance calculation.
 
 ## Install (Windows 10/11 64-bit)
 
