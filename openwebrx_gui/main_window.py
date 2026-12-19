@@ -1454,6 +1454,8 @@ class MainWindow(QMainWindow):
                 self.cw_toggle_btn.setChecked(False)
             if self.cw_enable_chk.isChecked():
                 self.cw_enable_chk.setChecked(False)
+            if self.digi_toggle_btn.isChecked():
+                self.digi_toggle_btn.setChecked(False)
         self._update_tuning_ui()
         self._push_demod_to_server()
 
@@ -1691,6 +1693,13 @@ class MainWindow(QMainWindow):
             self.digi_panel.refresh_telemetry()
 
     def _on_ft8_panel_toggled(self, visible: bool) -> None:
+        if visible:
+            if self.cw_toggle_btn.isChecked():
+                self.cw_toggle_btn.setChecked(False)
+            elif self.cw_enable_chk.isChecked():
+                self.cw_enable_chk.setChecked(False)
+            if self.digi_toggle_btn.isChecked():
+                self.digi_toggle_btn.setChecked(False)
         self.ft8_panel.setVisible(visible)
         if not visible and self._secondary_mod:
             # Stop server WSJT-X decoder when closing panel to save Pi CPU
@@ -1819,9 +1828,18 @@ class MainWindow(QMainWindow):
         self.ft8_count_lbl.setText("0 decodes")
 
     def _on_cw_panel_toggled(self, visible: bool) -> None:
+        if visible:
+            if self.ft8_toggle_btn.isChecked():
+                self.ft8_toggle_btn.setChecked(False)
+            if self.digi_toggle_btn.isChecked():
+                self.digi_toggle_btn.setChecked(False)
         self.cw_panel.setVisible(visible)
-        if visible and not self.cw_enable_chk.isChecked():
-            self.cw_enable_chk.setChecked(True)
+        if visible:
+            if not self.cw_enable_chk.isChecked():
+                self.cw_enable_chk.setChecked(True)
+        else:
+            if self.cw_enable_chk.isChecked():
+                self.cw_enable_chk.setChecked(False)
 
     def _on_cw_enabled_toggled(self, enabled: bool) -> None:
         self.dsp.cw.set_enabled(enabled)
@@ -1838,6 +1856,13 @@ class MainWindow(QMainWindow):
             self.notch_badge.setStyleSheet("color: #4ade80; font-size: 8pt;")
 
     def _on_digi_panel_toggled(self, visible: bool) -> None:
+        if visible:
+            if self.cw_toggle_btn.isChecked():
+                self.cw_toggle_btn.setChecked(False)
+            elif self.cw_enable_chk.isChecked():
+                self.cw_enable_chk.setChecked(False)
+            if self.ft8_toggle_btn.isChecked():
+                self.ft8_toggle_btn.setChecked(False)
         self.digi_panel.setVisible(visible)
         if not visible:
             self.digi_panel.stop_all()
