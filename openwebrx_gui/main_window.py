@@ -665,17 +665,16 @@ class MainWindow(QMainWindow):
         self.ft8_table.setStyleSheet(
             "QTableWidget { background-color: #070b11; alternate-background-color: #0d1320; color: #e2e8f0; "
             "gridline-color: #1e293b; font-family: Consolas; font-size: 9pt; border: 1px solid #1e293b; }"
-            "QHeaderView::section { background-color: #151b26; color: #93c5fd; border: 1px solid #263042; padding: 3px; font-weight: 600; }"
+            "QTableWidget::item { padding: 0px 5px; }"
+            "QHeaderView::section { background-color: #151b26; color: #93c5fd; border: 1px solid #263042; padding: 3px 5px; font-weight: 600; }"
         )
         hdr = self.ft8_table.horizontalHeader()
-        hdr.setSectionResizeMode(0, QHeaderView.ResizeToContents)
-        hdr.setSectionResizeMode(1, QHeaderView.ResizeToContents)
-        hdr.setSectionResizeMode(2, QHeaderView.ResizeToContents)
-        hdr.setSectionResizeMode(3, QHeaderView.ResizeToContents)
-        hdr.setSectionResizeMode(4, QHeaderView.ResizeToContents)
+        hdr.setMinimumSectionSize(44)
+        col_widths = {0: 82, 1: 60, 2: 50, 3: 56, 4: 100, 6: 152, 7: 135}
+        for col, width in col_widths.items():
+            hdr.setSectionResizeMode(col, QHeaderView.Interactive)
+            self.ft8_table.setColumnWidth(col, width)
         hdr.setSectionResizeMode(5, QHeaderView.Stretch)
-        hdr.setSectionResizeMode(6, QHeaderView.ResizeToContents)
-        hdr.setSectionResizeMode(7, QHeaderView.ResizeToContents)
         self.ft8_table.setMinimumHeight(130)
         self.ft8_table.setMaximumHeight(280)
         ft8_layout.addWidget(self.ft8_table)
