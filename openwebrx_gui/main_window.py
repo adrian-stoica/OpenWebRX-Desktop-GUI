@@ -869,7 +869,7 @@ class MainWindow(QMainWindow):
         rxl.addLayout(sq_row)
 
         # Server NR (off by default — let PC DSP handle NR!)
-        self.srv_nr_chk = QCheckBox("Server NR (Pi-side)")
+        self.srv_nr_chk = QCheckBox("Server-side NR")
         self.srv_nr_chk.setToolTip("Keep OFF when using PC Spectral NR for cleaner audio")
         self.srv_nr_chk.setChecked(False)
         rxl.addWidget(self.srv_nr_chk)
@@ -1862,7 +1862,7 @@ class MainWindow(QMainWindow):
 
     def _update_srv_status(self) -> None:
         self.st_srv.setText(
-            f"Pi CPU: {self._server_cpu:.0f}% / {self._server_temp:.0f}°C | Clients: {self._server_clients}"
+            f"Server CPU: {self._server_cpu:.0f}% / {self._server_temp:.0f}°C | Clients: {self._server_clients}"
         )
 
     def _refresh_telemetry(self) -> None:
@@ -1930,7 +1930,7 @@ class MainWindow(QMainWindow):
                 self.digi_toggle_btn.setChecked(False)
         self.ft8_panel.setVisible(visible)
         if not visible and self._secondary_mod:
-            # Stop server WSJT-X decoder when closing panel to save Pi CPU
+            # Stop server decoder when closing panel to save server CPU
             self.ft8_enable_chk.setChecked(False)
 
     def _on_ft8_enabled_toggled(self, enabled: bool) -> None:
