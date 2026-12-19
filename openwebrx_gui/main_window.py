@@ -56,7 +56,7 @@ MODE_DEFAULTS: dict[str, tuple[int, int]] = {
     "wfm": (-75000, 75000),
 }
 
-TUNING_STEPS = [10, 50, 100, 500, 1000, 2500, 5000, 9000, 10000, 12500, 25000]
+TUNING_STEPS = [10, 50, 100, 500, 1000, 2500, 3125, 5000, 6250, 9000, 10000, 12500, 25000]
 
 WSJT_MODES: dict[str, tuple[int, int, float]] = {
     # mode_key: (low_cut, high_cut, cycle_seconds)
@@ -1416,7 +1416,10 @@ class MainWindow(QMainWindow):
     def _step_frequency(self, direction: int) -> None:
         tuned = self._center_freq + self._offset_freq
         step = max(1, self._tuning_step)
-        if direction > 0:
+        # Preserve the 6.25 kHz PMR446 channel raster when stepping by 12.5 kHz (CH1..CH16)
+        if step == 12500 and 446000000 <= tuned <= 446200000 and (tuned % 12500) == 6250:
+            nxt = tuned + direction * 12500
+        elif direction > 0:
             nxt = (math.floor(tuned / step) + 1) * step
         else:
             nxt = (math.ceil(tuned / step) - 1) * step
