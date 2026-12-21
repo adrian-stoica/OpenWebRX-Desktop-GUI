@@ -129,10 +129,11 @@ class WaterfallWidget(QWidget):
         self._last_fft: Optional[np.ndarray] = None
         self._spec_target: Optional[np.ndarray] = None
         self._spec_display: Optional[np.ndarray] = None
-        self._wf_rows: int = 512
+        self._wf_rows: int = 1024
         self._hist_db: np.ndarray = np.full((self._wf_rows, self._fft_size), -140.0, dtype=np.float32)
         self._head: int = 0  # index of newest row in circular buffers
         self._hist_count: int = 0  # number of valid rows stored (0.._wf_rows)
+        self._rgb_valid_rows: int = 0  # number of newest rows projected in _wf_rgb
         self._wf_width: int = 1024
         self._wf_rgb: np.ndarray = np.zeros((self._wf_rows, self._wf_width, 3), dtype=np.uint8)
         self._wf_img: QImage = QImage(
@@ -224,6 +225,7 @@ class WaterfallWidget(QWidget):
         self._wf_rgb.fill(0)
         self._head = 0
         self._hist_count = 0
+        self._rgb_valid_rows = 0
         self._wf_dirty = False
         self._spec_target = None
         self._spec_display = None
@@ -238,14 +240,32 @@ class WaterfallWidget(QWidget):
             self._dial_bookmarks = items
         self.update()
 
-    def _ensure_wf_width(self, target_w: int) -> None:
+    def _ensure_wf_size(self, target_w: int, target_h: int) -> None:
         target_w = max(256, int(target_w))
-        if target_w != self._wf_width:
+        needed_rows = min(4096, max(self._wf_rows, int(target_h) + 64))
+        rows_changed = needed_rows > self._wf_rows
+        if rows_changed:
+            new_hist = np.full((needed_rows, self._fft_size), -140.0, dtype=np.float32)
+            cnt = min(self._hist_count, self._wf_rows)
+            if cnt > 0:
+                head = self._head
+                first = min(cnt, self._wf_rows - head)
+                new_hist[:first] = self._hist_db[head : head + first]
+                rem = cnt - first
+                if rem > 0:
+                    new_hist[first : first + rem] = self._hist_db[:rem]
+            self._hist_db = new_hist
+            self._head = 0
+            self._hist_count = cnt
+            self._wf_rows = needed_rows
+
+        if rows_changed or target_w != self._wf_width:
             self._wf_width = target_w
             self._wf_rgb = np.zeros((self._wf_rows, self._wf_width, 3), dtype=np.uint8)
             self._wf_img = QImage(
                 self._wf_rgb.data, self._wf_width, self._wf_rows, self._wf_width * 3, QImage.Format_RGB888
             )
+            self._rgb_valid_rows = 0
             self._wf_dirty = True
 
     def _project_rows_to_rgb(self, rows_db: np.ndarray) -> np.ndarray:
@@ -282,6 +302,7 @@ class WaterfallWidget(QWidget):
         count = min(self._hist_count, self._wf_rows, max(1, max_vis_rows))
         if count <= 0:
             self._wf_rgb.fill(0)
+            self._rgb_valid_rows = 0
             return
         head = self._head
         first = min(count, self._wf_rows - head)
@@ -289,6 +310,7 @@ class WaterfallWidget(QWidget):
         rem = count - first
         if rem > 0:
             self._wf_rgb[:rem] = self._project_rows_to_rgb(self._hist_db[:rem])
+        self._rgb_valid_rows = count
 
     def _on_anim_tick(self) -> None:
         now = time.monotonic()
@@ -326,6 +348,7 @@ class WaterfallWidget(QWidget):
             self._hist_db = np.full((self._wf_rows, self._fft_size), -140.0, dtype=np.float32)
             self._head = 0
             self._hist_count = 0
+            self._rgb_valid_rows = 0
             self._wf_rgb.fill(0)
             self._spec_target = None
             self._spec_display = None
@@ -337,7 +360,8 @@ class WaterfallWidget(QWidget):
         else:
             self._spec_target = 0.50 * self._spec_target + 0.50 * fft_db
 
-        self._ensure_wf_width(self.width())
+        _, _, _, y_wf = self._layout_y()
+        self._ensure_wf_size(self.width(), max(1, self.height() - y_wf))
 
         # Zero-copy circular advance (newest row written at _head)
         self._head = (self._head - 1) % self._wf_rows
@@ -347,6 +371,7 @@ class WaterfallWidget(QWidget):
 
         if not self._wf_dirty:
             self._wf_rgb[self._head] = self._project_rows_to_rgb(fft_db)
+            self._rgb_valid_rows = min(self._hist_count, self._rgb_valid_rows + 1)
 
         if not self._anim_timer.isActive():
             self._last_tick_ts = now
@@ -402,11 +427,11 @@ class WaterfallWidget(QWidget):
 
         # 1. Waterfall (zero-copy 2-slice circular draw + smooth 60 FPS sub-pixel vertical glide)
         wf_h = max(1, h - y_wf)
-        self._ensure_wf_width(w)
-        if self._wf_dirty:
-            self._rebuild_rgb_cache(wf_h + 2)
+        self._ensure_wf_size(w, wf_h)
+        if self._wf_dirty or (self._hist_count > self._rgb_valid_rows and wf_h + 2 > self._rgb_valid_rows):
+            self._rebuild_rgb_cache(wf_h + 4)
 
-        src_h = min(self._hist_count, self._wf_rows, wf_h + 1)
+        src_h = min(self._hist_count, self._wf_rows, wf_h + 2)
         if src_h > 0:
             # Sub-pixel offset in [0.0, 1.0) glides smoothly downward between incoming FFT frames
             if self._last_fft_ts > 0.0 and self._anim_timer.isActive():
