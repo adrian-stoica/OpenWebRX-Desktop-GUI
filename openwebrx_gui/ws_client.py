@@ -58,6 +58,7 @@ class OpenWebRXClient(QObject):
         self._audio_codec = ImaAdpcmCodec()
         self._fft_compression = "adpcm"
         self._audio_compression = "adpcm"
+        self._fft_size = 4096
         self._output_rate = 12000
         self._hd_output_rate = 48000
 
@@ -340,6 +341,11 @@ class OpenWebRXClient(QObject):
                 self._audio_codec.reset()
             if "fft_compression" in val:
                 self._fft_compression = val["fft_compression"]
+            if "fft_size" in val:
+                try:
+                    self._fft_size = max(256, int(val["fft_size"]))
+                except (TypeError, ValueError):
+                    pass
             self.config_received.emit(val)
         elif msg_type == "receiver_details" and isinstance(val, dict):
             self.receiver_details.emit(val)
@@ -406,13 +412,30 @@ class OpenWebRXClient(QObject):
         payload = raw[1:]
 
         if pkt_type == 1:
-            # Main FFT data
+            # Main FFT data (OpenWebRX+ may concatenate 2+ FFT frames in a single WebSocket packet!)
             if self._fft_compression == "none":
-                arr = np.frombuffer(payload, dtype="<f4").copy()
+                frame_bytes = self._fft_size * 4
+                if frame_bytes > 0 and len(payload) >= frame_bytes and len(payload) % frame_bytes == 0:
+                    for off in range(0, len(payload), frame_bytes):
+                        arr = np.frombuffer(payload[off : off + frame_bytes], dtype="<f4").copy()
+                        if arr.size > 0:
+                            self.fft_received.emit(arr)
+                else:
+                    arr = np.frombuffer(payload, dtype="<f4").copy()
+                    if arr.size > 0:
+                        self.fft_received.emit(arr)
             else:
-                arr = self._fft_codec.decode_fft(payload)
-            if arr.size > 0:
-                self.fft_received.emit(arr)
+                # Each ADPCM FFT frame is (fft_size + COMPRESS_FFT_PAD_N) // 2 bytes (e.g. 2053 for 4096 bins)
+                frame_bytes = (self._fft_size + 10) // 2
+                if frame_bytes > 0 and len(payload) >= frame_bytes and len(payload) % frame_bytes == 0:
+                    for off in range(0, len(payload), frame_bytes):
+                        arr = self._fft_codec.decode_fft(payload[off : off + frame_bytes])
+                        if arr.size > 0:
+                            self.fft_received.emit(arr)
+                else:
+                    arr = self._fft_codec.decode_fft(payload)
+                    if arr.size > 0:
+                        self.fft_received.emit(arr)
         elif pkt_type == 2:
             # Standard mono audio (12000 Hz)
             if self._audio_compression == "adpcm":
