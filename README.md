@@ -11,7 +11,8 @@ Works with your own local OpenWebRX+ instance (e.g. `http://192.168.1.100:8073`)
 ### Receiver & Waterfall
 - **60 FPS HiDPI waterfall & spectrum:** zero-rebuild 3-level peak-preserving `RGB32` mipmap ring buffer (instant zoom/pan with dynamic tall-window row scaling), 1024-step LUTs with 8 colormaps (`SDR# Classic`, `SDR# Dark HD`, `Default`, `Google Turbo`, `Viridis`, `Inferno`, `Deep Ocean`, `Grayscale`), `Contrast` (gamma) and asymmetric `Smooth` (attack/decay) controls, sub-pixel anti-aliased spectrum with vertical frequency grid and `Peak Hold`.
 - **Tuning & passband:** `SAM / AM / LSB / USB / CW / FT8 / FM / WFM`, **Binaural ISB (`L: LSB | R: USB`)**, dynamic **Digital Voice / Broadcast** selector (`DMR`, `D-STAR`, `YSF`, `NXDN`, `P25`, `M17`, `FreeDV`, `DRM`, `DAB` — shown only when supported by the connected server, with live `metadata` bar), draggable passband edges, bandwidth presets (`2.4k–6k`), direct frequency entry (`7.320` MHz or `4625` kHz), steps down to `10 Hz` including `3.125 / 6.25 / 12.5 kHz` (with PMR446 raster support), profile selector, S-meter, squelch, server telemetry, and a `Map` shortcut (`<server>/map`).
-- **EiBi & bandplan bookmarks:** clickable labels with station/distance tooltips.
+- **EiBi & bandplan bookmarks:** clickable labels with station/distance tooltips (includes optional [`EiBi_Bookmarks_Updater/`](EiBi_Bookmarks_Updater/) server-side hourly updater script for OpenWebRX / OpenWebRX+).
+- **Desktop ergonomics:** collapsible right-sidebar sections (state saved in `config.json`) and Windows single-instance protection (re-opening brings the existing window to front).
 - **Anti-Ban Guard:** throttles rapid profile switches and reconnects to avoid triggering OpenWebRX+ bot bans on public or local servers.
 
 ### Local PC Audio DSP (dedicated worker thread)

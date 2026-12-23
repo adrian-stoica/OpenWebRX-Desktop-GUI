@@ -268,7 +268,83 @@ QStatusBar {
 QScrollArea {
     border: none;
 }
+QFrame#sectionCard {
+    background-color: #141923;
+    border: 1px solid #263042;
+    border-radius: 6px;
+}
+QPushButton#sectionHeader {
+    background-color: transparent;
+    border: none;
+    border-bottom: 1px solid #263042;
+    border-top-left-radius: 5px;
+    border-top-right-radius: 5px;
+    border-bottom-left-radius: 0px;
+    border-bottom-right-radius: 0px;
+    padding: 6px 10px;
+    text-align: left;
+    color: #7dd3fc;
+    font-weight: 600;
+    font-size: 9pt;
+}
+QPushButton#sectionHeader:hover {
+    background-color: #1a2333;
+    color: #bae6fd;
+}
+QPushButton#sectionHeader[collapsed="true"] {
+    border-bottom: none;
+    border-radius: 5px;
+}
 """
+
+
+class _CollapsibleSection(QFrame):
+    """Expandable / collapsible card replacing QGroupBox in the right sidebar."""
+
+    def __init__(self, title: str, expanded: bool = True, spacing: int = 6, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("sectionCard")
+        self._title = title
+        self._expanded = bool(expanded)
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        self._header_btn = QPushButton()
+        self._header_btn.setObjectName("sectionHeader")
+        self._header_btn.setCursor(Qt.PointingHandCursor)
+        self._header_btn.clicked.connect(self.toggle)
+        outer.addWidget(self._header_btn)
+
+        self.body = QWidget()
+        self.body_layout = QVBoxLayout(self.body)
+        self.body_layout.setContentsMargins(10, 8, 10, 10)
+        self.body_layout.setSpacing(spacing)
+        outer.addWidget(self.body)
+
+        self._sync_ui()
+
+    def is_expanded(self) -> bool:
+        return self._expanded
+
+    def set_expanded(self, expanded: bool) -> None:
+        val = bool(expanded)
+        if val != self._expanded:
+            self._expanded = val
+            self._sync_ui()
+
+    def toggle(self) -> None:
+        self.set_expanded(not self._expanded)
+
+    def _sync_ui(self) -> None:
+        arrow = "▾" if self._expanded else "▸"
+        escaped = self._title.replace("&", "&&")
+        self._header_btn.setText(f"{arrow}  {escaped}")
+        self._header_btn.setProperty("collapsed", not self._expanded)
+        self._header_btn.style().unpolish(self._header_btn)
+        self._header_btn.style().polish(self._header_btn)
+        self.body.setVisible(self._expanded)
 
 
 class _HighlightComboDelegate(QStyledItemDelegate):
@@ -434,6 +510,11 @@ class MainWindow(QMainWindow):
             "cw_auto_pitch": self.cw_auto_pitch_chk.isChecked(),
             "cw_pitch_hz": self.cw_pitch_slider.value(),
             "cw_squelch_db": self.cw_sq_slider.value(),
+            "sections_expanded": {
+                "rx": self.rx_sec.is_expanded(),
+                "dsp": self.dsp_sec.is_expanded(),
+                "wf": self.wf_sec.is_expanded(),
+            },
         }
         try:
             with open(self._config_path, "w", encoding="utf-8") as f:
@@ -717,9 +798,8 @@ class MainWindow(QMainWindow):
         pv.setSpacing(6)
 
         # --- 1. Receiver Tuning & Profile ---
-        rx_grp = QGroupBox("Receiver && Tuning")
-        rxl = QVBoxLayout(rx_grp)
-        rxl.setSpacing(6)
+        self.rx_sec = _CollapsibleSection("Receiver & Tuning", expanded=True, spacing=6)
+        rxl = self.rx_sec.body_layout
 
         # Large Frequency Input + Step Buttons
         freq_row = QHBoxLayout()
@@ -889,12 +969,11 @@ class MainWindow(QMainWindow):
         self.srv_nr_chk.setChecked(False)
         rxl.addWidget(self.srv_nr_chk)
 
-        pv.addWidget(rx_grp)
+        pv.addWidget(self.rx_sec)
 
         # --- 2. PC Local Audio DSP & Jitter Buffer ---
-        dsp_grp = QGroupBox("PC Local Audio DSP && Buffer")
-        dspl = QVBoxLayout(dsp_grp)
-        dspl.setSpacing(6)
+        self.dsp_sec = _CollapsibleSection("PC Local Audio DSP & Buffer", expanded=True, spacing=6)
+        dspl = self.dsp_sec.body_layout
 
         # Output Device
         dev_row = QHBoxLayout()
@@ -1022,12 +1101,11 @@ class MainWindow(QMainWindow):
         tone_row.addWidget(self.agc_chk)
         dspl.addLayout(tone_row)
 
-        pv.addWidget(dsp_grp)
+        pv.addWidget(self.dsp_sec)
 
         # --- 3. Waterfall Controls ---
-        wf_grp = QGroupBox("Waterfall && Display")
-        wfl = QVBoxLayout(wf_grp)
-        wfl.setSpacing(5)
+        self.wf_sec = _CollapsibleSection("Waterfall & Display", expanded=True, spacing=5)
+        wfl = self.wf_sec.body_layout
 
         min_row = QHBoxLayout()
         min_row.addWidget(QLabel("Min dB:"))
@@ -1101,7 +1179,7 @@ class MainWindow(QMainWindow):
         disp_row.addWidget(self.bm_chk)
         wfl.addLayout(disp_row)
 
-        pv.addWidget(wf_grp)
+        pv.addWidget(self.wf_sec)
         pv.addStretch()
 
         scroll.setWidget(panel)
@@ -1242,6 +1320,12 @@ class MainWindow(QMainWindow):
         self.wf_max_slider.setValue(int(self._cfg.get("wf_max", -20)))
         self.wf_gamma_slider.setValue(int(self._cfg.get("wf_gamma", 135)))
         self.wf_smooth_slider.setValue(int(self._cfg.get("wf_smooth", 35)))
+
+        sec_cfg = self._cfg.get("sections_expanded", {})
+        if isinstance(sec_cfg, dict):
+            self.rx_sec.set_expanded(bool(sec_cfg.get("rx", True)))
+            self.dsp_sec.set_expanded(bool(sec_cfg.get("dsp", True)))
+            self.wf_sec.set_expanded(bool(sec_cfg.get("wf", True)))
 
         dev_name = self._cfg.get("audio_device_name", "")
         if dev_name:
