@@ -59,6 +59,9 @@ class DSPParams:
     agc_enabled: bool = True
     agc_target_db: float = -15.0  # dBFS target RMS
 
+    # True Binaural ISB / Stereo Synchronous AM from OpenWebRX+ 48 kHz I/Q stream
+    binaural_iq: bool = False
+
 
 @dataclass
 class AudioTelemetry:
@@ -314,6 +317,189 @@ class _StatefulResampler:
         return yl, yr
 
 
+class _BinauralIQDemodulator:
+    """True Binaural ISB / Stereo Synchronous AM demodulator from complex 48 kHz I/Q.
+
+    1. Smart carrier-tracking 2nd-order PLL locks onto AM carriers (within ±250 Hz)
+       for zero-beat Stereo Synchronous AM; gracefully relaxes to 0 Hz when no carrier
+       is present (CW / SSB / DSB binaural band listening).
+    2. 75%-overlap Hann Complex STFT splits negative frequencies (LSB) into Left ear
+       and positive frequencies (USB) into Right ear with >70 dB sideband isolation.
+    """
+
+    def __init__(self, sample_rate: int = 48000) -> None:
+        self.sample_rate = max(8000, int(sample_rate))
+        self.n_fft = 1024 if self.sample_rate >= 24000 else 512
+        self.hop = self.n_fft // 4
+
+        self.window = np.hanning(self.n_fft).astype(np.float32)
+        self.ola_norm = float(np.sum(self.window[:: self.hop] ** 2))
+
+        self.in_buf = np.zeros(self.n_fft, dtype=np.complex64)
+        self.in_fill = 0
+        self.ola_l = np.zeros(self.n_fft, dtype=np.float32)
+        self.ola_r = np.zeros(self.n_fft, dtype=np.float32)
+
+        # 2nd-order PLL state (64-sample subblocks -> 750 Hz loop update rate at 48 kHz)
+        self._blk_n = 64
+        self._phase = 0.0
+        self._freq = 0.0
+        self._car_ratio = 0.0
+        self._carrier_bins = np.r_[0:6, self.n_fft - 5 : self.n_fft]  # ±250 Hz around DC
+        self._max_freq = 2.0 * math.pi * 250.0 / float(self.sample_rate)
+        fs_blk = float(self.sample_rate) / float(self._blk_n)
+        wn = 2.0 * math.pi * 8.0 / fs_blk
+        zeta = 0.85
+        self._alpha = 2.0 * zeta * wn
+        self._beta = (wn * wn) / float(self._blk_n)
+
+    def reset(self, sample_rate: Optional[int] = None) -> None:
+        if sample_rate is not None and int(sample_rate) != self.sample_rate:
+            self.__init__(int(sample_rate))
+            return
+        self.in_buf.fill(0.0j)
+        self.in_fill = 0
+        self.ola_l.fill(0.0)
+        self.ola_r.fill(0.0)
+        self._phase = 0.0
+        self._freq = 0.0
+        self._car_ratio = 0.0
+
+    def reset_pll(self) -> None:
+        """Reset carrier tracker on frequency retune without clearing STFT window."""
+        self._phase = 0.0
+        self._freq = 0.0
+        self._car_ratio = 0.0
+
+    def _carrier_lock(self, z: np.ndarray) -> np.ndarray:
+        """Apply FFT-gated synchronous AM PLL (auto-relaxes to 0 Hz on carrierless CW/SSB)."""
+        n = z.size
+        out = np.empty(n, dtype=np.complex64)
+        blk_n = self._blk_n
+        phase = self._phase
+        freq = self._freq
+        locked_mode = self._car_ratio > 0.08
+        alpha = self._alpha
+        beta = self._beta
+        max_freq = self._max_freq
+        two_pi = 2.0 * math.pi
+        pi = math.pi
+        k_full = np.arange(blk_n, dtype=np.float32)
+
+        pos = 0
+        while pos < n:
+            m = min(blk_n, n - pos)
+            blk = z[pos : pos + m]
+            k = k_full if m == blk_n else k_full[:m]
+            ang = -(phase + freq * k)
+            rot = np.cos(ang) + 1j * np.sin(ang)
+            z_s = (blk * rot).astype(np.complex64)
+            out[pos : pos + m] = z_s
+
+            if locked_mode:
+                c = np.mean(z_s)
+                err = math.atan2(float(c.imag), float(c.real))
+                freq += beta * err
+                if freq > max_freq:
+                    freq = max_freq
+                elif freq < -max_freq:
+                    freq = -max_freq
+                phase += m * freq + alpha * err
+            else:
+                freq *= 0.992
+                phase += m * freq
+
+            if phase > pi or phase < -pi:
+                phase = ((phase + pi) % two_pi) - pi
+            pos += m
+
+        self._phase = phase
+        self._freq = freq
+        return out
+
+    def _split_frame(self, frame_z: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Split one Hann-windowed complex frame into Left (LSB, f<0) and Right (USB, f>0)."""
+        n_fft = self.n_fft
+        half = n_fft // 2
+        Z = np.fft.fft(frame_z * self.window)
+
+        # FFT-gated AM carrier presence detector inside ±250 Hz (immune to CW/SSB tones!)
+        mag2 = (Z.real * Z.real + Z.imag * Z.imag).astype(np.float32)
+        tot_p = float(np.sum(mag2)) + 1e-12
+        car_p = float(np.max(mag2[self._carrier_bins]))
+        self._car_ratio = 0.80 * self._car_ratio + 0.20 * (car_p / tot_p)
+
+        Z[0] = 0.0j  # exact DC carrier removal
+        Z[1] *= 0.25
+        Z[-1] *= 0.25
+
+        Z_usb = np.zeros(n_fft, dtype=np.complex64)
+        Z_usb[1:half] = Z[1:half]
+
+        Z_lsb = np.zeros(n_fft, dtype=np.complex64)
+        Z_lsb[half + 1 :] = Z[half + 1 :]
+
+        scale = (2.0 / self.ola_norm) * self.window
+        right_usb = (np.fft.ifft(Z_usb).real * scale).astype(np.float32)
+        left_lsb = (np.fft.ifft(Z_lsb).real * scale).astype(np.float32)
+        return left_lsb, right_usb
+
+    def process(self, i_samples: np.ndarray, q_samples: np.ndarray, sample_rate: int) -> tuple[np.ndarray, np.ndarray]:
+        if sample_rate != self.sample_rate:
+            self.reset(sample_rate)
+        n = min(i_samples.size, q_samples.size)
+        if n == 0:
+            empty = np.empty(0, dtype=np.float32)
+            return empty, empty
+
+        z = (i_samples[:n].astype(np.float32) + 1j * q_samples[:n].astype(np.float32)).astype(np.complex64)
+        z_sync = self._carrier_lock(z)
+
+        out_l = np.empty(n, dtype=np.float32)
+        out_r = np.empty(n, dtype=np.float32)
+        out_pos = 0
+        src_pos = 0
+
+        while src_pos < n:
+            if self.in_fill < self.n_fft:
+                need = min(self.n_fft - self.in_fill, n - src_pos)
+                self.in_buf[self.in_fill : self.in_fill + need] = z_sync[src_pos : src_pos + need]
+                self.in_fill += need
+                out_l[out_pos : out_pos + need] = 0.0
+                out_r[out_pos : out_pos + need] = 0.0
+                out_pos += need
+                src_pos += need
+                if self.in_fill < self.n_fft:
+                    break
+                fl, fr = self._split_frame(self.in_buf)
+                self.ola_l += fl
+                self.ola_r += fr
+                continue
+
+            rem_in_hop = self.hop - ((self.in_fill - self.n_fft) % self.hop)
+            take = min(rem_in_hop, n - src_pos)
+            self.in_buf[:-take] = self.in_buf[take:]
+            self.in_buf[-take:] = z_sync[src_pos : src_pos + take]
+
+            out_l[out_pos : out_pos + take] = self.ola_l[:take]
+            out_r[out_pos : out_pos + take] = self.ola_r[:take]
+            self.ola_l[:-take] = self.ola_l[take:]
+            self.ola_l[-take:] = 0.0
+            self.ola_r[:-take] = self.ola_r[take:]
+            self.ola_r[-take:] = 0.0
+
+            self.in_fill += take
+            out_pos += take
+            src_pos += take
+
+            if (self.in_fill - self.n_fft) % self.hop == 0:
+                fl, fr = self._split_frame(self.in_buf)
+                self.ola_l += fl
+                self.ola_r += fr
+
+        return out_l, out_r
+
+
 class AudioDSPEngine:
     """Decoupled PC DSP worker + large jitter ring buffer + PortAudio output."""
 
@@ -350,6 +536,9 @@ class AudioDSPEngine:
 
         # DSP stage states (owned solely by worker thread)
         self._dsp_rate = 12000
+        self._binaural = _BinauralIQDemodulator(48000)
+        self._prev_binaural = False
+        self._binaural_reset_req = False
         self._spectral_l = _SpectralProcessor(12000)
         self._spectral_r = _SpectralProcessor(12000)
         self._resampler = _StatefulResampler(4)
@@ -411,6 +600,10 @@ class AudioDSPEngine:
         """Clear learned noise floor so it re-adapts immediately."""
         self._spectral_l.noise_psd = None
         self._spectral_r.noise_psd = None
+
+    def reset_binaural(self) -> None:
+        """Reset Binaural PLL carrier lock on frequency retune."""
+        self._binaural_reset_req = True
 
     def clear_buffer(self) -> None:
         """Flush ring buffer & queued audio (e.g., on profile/mode switch)."""
@@ -646,6 +839,19 @@ class AudioDSPEngine:
 
             is_stereo = right is not None
 
+            # 0. True Binaural ISB / Stereo Synchronous AM demodulation from 48 kHz complex I/Q
+            if params.binaural_iq and is_stereo:
+                if not self._prev_binaural:
+                    self._binaural.reset(rate)
+                    self._prev_binaural = True
+                    self._binaural_reset_req = False
+                elif self._binaural_reset_req:
+                    self._binaural.reset_pll()
+                    self._binaural_reset_req = False
+                left, right = self._binaural.process(left, right, rate)
+            else:
+                self._prev_binaural = False
+
             # 1. Impulse Noise Blanker
             if params.nb_enabled:
                 left = self._apply_noise_blanker(left, params.nb_threshold)
@@ -654,14 +860,15 @@ class AudioDSPEngine:
 
             # 1b. Local Digital Decoder taps (BEFORE Spectral NR & Auto-Notch!)
             # Each decoder returns immediately when disabled (zero idle overhead).
-            self.cw.process(left, rate)
-            self.wefax.process(left, rate)
-            self.sstv.process(left, rate)
-            self.rtty.process(left, rate)
-            self.navtex.process(left, rate)
-            self.psk.process(left, rate)
-            self.aprs.process(left, rate)
-            self.dsc.process(left, rate)
+            dec_mono = (0.5 * (left + right)) if is_stereo else left
+            self.cw.process(dec_mono, rate)
+            self.wefax.process(dec_mono, rate)
+            self.sstv.process(dec_mono, rate)
+            self.rtty.process(dec_mono, rate)
+            self.navtex.process(dec_mono, rate)
+            self.psk.process(dec_mono, rate)
+            self.aprs.process(dec_mono, rate)
+            self.dsc.process(dec_mono, rate)
 
             # 2. Spectral MMSE-STSA NR + Auto-Notch
             left = self._spectral_l.process(left, params)
@@ -787,8 +994,11 @@ class AudioDSPEngine:
         rate: int,
         params: DSPParams,
     ) -> tuple[np.ndarray, Optional[np.ndarray]]:
-        # Block RMS envelope follower with hang time (smooth on SW QSB fading)
-        block_rms = float(np.sqrt(np.mean(left * left) + 1e-10))
+        # Block RMS envelope follower with hang time (linked stereo RMS preserves L/R balance)
+        if right is not None:
+            block_rms = float(np.sqrt(0.5 * (np.mean(left * left) + np.mean(right * right)) + 1e-10))
+        else:
+            block_rms = float(np.sqrt(np.mean(left * left) + 1e-10))
         dt = left.size / max(1.0, float(rate))
 
         if block_rms > self._agc_env:

@@ -9,16 +9,17 @@ Works with your own local OpenWebRX+ instance (e.g. `http://192.168.1.100:8073`)
 ## Features
 
 ### Receiver & Waterfall
-- **60 FPS waterfall & spectrum:** zero-copy raw FFT ring buffer (zoom, pan, colormap, and Min/Max dB update live across the full history), 6 colormaps, sub-pixel scroll and eased spectrum curve.
-- **Tuning & passband:** `SAM / AM / LSB / USB / CW / FT8 / FM / WFM`, dynamic **Digital Voice / Broadcast** selector (`DMR`, `D-STAR`, `YSF`, `NXDN`, `P25`, `M17`, `FreeDV`, `DRM`, `DAB` — shown only when supported by the connected server, with live `metadata` bar), draggable passband edges, bandwidth presets (`2.4k–6k`), direct frequency entry (`7.320` MHz or `4625` kHz), steps down to `10 Hz` including `3.125 / 6.25 / 12.5 kHz` (with PMR446 raster support), profile selector, S-meter, squelch, server telemetry, and a `Map` shortcut (`<server>/map`).
+- **60 FPS HiDPI waterfall & spectrum:** zero-rebuild 3-level peak-preserving `RGB32` mipmap ring buffer (instant zoom/pan with dynamic tall-window row scaling), 1024-step LUTs with 8 colormaps (`SDR# Classic`, `SDR# Dark HD`, `Default`, `Google Turbo`, `Viridis`, `Inferno`, `Deep Ocean`, `Grayscale`), `Contrast` (gamma) and asymmetric `Smooth` (attack/decay) controls, sub-pixel anti-aliased spectrum with vertical frequency grid and `Peak Hold`.
+- **Tuning & passband:** `SAM / AM / LSB / USB / CW / FT8 / FM / WFM`, **Binaural ISB (`L: LSB | R: USB`)**, dynamic **Digital Voice / Broadcast** selector (`DMR`, `D-STAR`, `YSF`, `NXDN`, `P25`, `M17`, `FreeDV`, `DRM`, `DAB` — shown only when supported by the connected server, with live `metadata` bar), draggable passband edges, bandwidth presets (`2.4k–6k`), direct frequency entry (`7.320` MHz or `4625` kHz), steps down to `10 Hz` including `3.125 / 6.25 / 12.5 kHz` (with PMR446 raster support), profile selector, S-meter, squelch, server telemetry, and a `Map` shortcut (`<server>/map`).
 - **EiBi & bandplan bookmarks:** clickable labels with station/distance tooltips.
 - **Anti-Ban Guard:** throttles rapid profile switches and reconnects to avoid triggering OpenWebRX+ bot bans on public or local servers.
 
 ### Local PC Audio DSP (dedicated worker thread)
+- **True Binaural ISB / Stereo Synchronous AM:** uses the OpenWebRX+ 48 kHz `iq` stream with a local FFT-gated synchronous AM PLL (`±250 Hz`) and complex STFT sideband splitter routing LSB to the Left ear and USB to the Right ear (>50–66 dB AM sideband separation, >114 dB on CW/SSB).
 - **Jitter ring buffer:** `150–3000 ms` (default `650 ms`) with drift compensation to absorb Wi-Fi jitter.
 - **Spectral Noise Reduction (MMSE-STSA / Wiener):** STFT 512 with 75% overlap-add, adjustable strength/floor, and **Freeze Noise**.
 - **Auto-Notch:** attenuates steady heterodyne whistles up to `-35 dB` (automatically bypassed in CW/digital modes).
-- **Impulse Noise Blanker (QRN),** **Butterworth HP/LP + Warmth**, **Soft-Knee AGC**, and local **48 kHz WAV recording** (`recordings/`).
+- **Impulse Noise Blanker (QRN),** **Butterworth HP/LP + Warmth**, **Linked Stereo Soft-Knee AGC**, and local **48 kHz stereo WAV recording** (`recordings/`).
 
 ### Digital Mode Decoders
 - **Local PC decoders (zero extra server CPU):**

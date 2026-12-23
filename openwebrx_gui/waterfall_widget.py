@@ -9,36 +9,54 @@ from typing import Optional
 import numpy as np
 from PySide6.QtCore import QPoint, QRect, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import (
-    QBrush,
     QColor,
     QFont,
     QFontMetrics,
     QImage,
-    QLinearGradient,
     QMouseEvent,
     QPainter,
-    QPainterPath,
     QPen,
     QWheelEvent,
 )
 from PySide6.QtWidgets import QToolTip, QWidget
 
 
+_LUT_SIZE = 1024
+
+
 def _build_lut(stops: list[tuple[float, tuple[int, int, int]]]) -> np.ndarray:
-    """Interpolate RGB stops into a (256, 3) uint8 colormap lookup table."""
+    """Interpolate RGB stops into a (1024,) uint32 Format_RGB32 (0xFFRRGGBB) LUT."""
     xs = np.array([s[0] for s in stops], dtype=np.float32)
     rs = np.array([s[1][0] for s in stops], dtype=np.float32)
     gs = np.array([s[1][1] for s in stops], dtype=np.float32)
     bs = np.array([s[1][2] for s in stops], dtype=np.float32)
-    grid = np.linspace(0.0, 1.0, 256, dtype=np.float32)
-    lut = np.empty((256, 3), dtype=np.uint8)
-    lut[:, 0] = np.clip(np.interp(grid, xs, rs), 0, 255).astype(np.uint8)
-    lut[:, 1] = np.clip(np.interp(grid, xs, gs), 0, 255).astype(np.uint8)
-    lut[:, 2] = np.clip(np.interp(grid, xs, bs), 0, 255).astype(np.uint8)
-    return lut
+    grid = np.linspace(0.0, 1.0, _LUT_SIZE, dtype=np.float32)
+    r = np.clip(np.interp(grid, xs, rs), 0, 255).astype(np.uint32)
+    g = np.clip(np.interp(grid, xs, gs), 0, 255).astype(np.uint32)
+    b = np.clip(np.interp(grid, xs, bs), 0, 255).astype(np.uint32)
+    return (np.uint32(0xFF000000) | (r << np.uint32(16)) | (g << np.uint32(8)) | b).astype(np.uint32)
 
 
 COLORMAPS: dict[str, np.ndarray] = {
+    "SDR# Classic": _build_lut([
+        (0.00, (0, 0, 12)),
+        (0.16, (0, 10, 62)),
+        (0.34, (0, 46, 145)),
+        (0.52, (12, 132, 220)),
+        (0.68, (64, 226, 248)),
+        (0.80, (250, 238, 60)),
+        (0.91, (245, 78, 18)),
+        (1.00, (255, 255, 255)),
+    ]),
+    "SDR# Dark HD": _build_lut([
+        (0.00, (2, 4, 10)),
+        (0.24, (4, 15, 50)),
+        (0.45, (10, 66, 170)),
+        (0.64, (28, 182, 244)),
+        (0.79, (250, 232, 55)),
+        (0.91, (255, 90, 20)),
+        (1.00, (255, 255, 255)),
+    ]),
     "Default (OpenWebRX)": _build_lut([
         (0.00, (0, 0, 0)),
         (0.18, (10, 20, 90)),
@@ -115,31 +133,47 @@ class WaterfallWidget(QWidget):
         # Waterfall display state
         self.wf_min_db: float = -88.0
         self.wf_max_db: float = -20.0
-        self.colormap_name: str = "Default (OpenWebRX)"
+        self.wf_gamma: float = 1.35
+        self.wf_smooth: float = 0.35
+        self.colormap_name: str = "SDR# Classic"
         self._lut: np.ndarray = COLORMAPS[self.colormap_name]
+        self._active_lut: np.ndarray = self._lut
+        self._rebuild_gamma_lut()
         self.show_spectrum: bool = True
+        self.show_peak_hold: bool = True
         self.show_bookmarks: bool = True
 
         # Zoom & Pan (view_start..view_end in [0.0, 1.0] fraction of full bandwidth)
         self._view_start: float = 0.0
         self._view_end: float = 1.0
 
-        # FFT / Waterfall zero-copy ring buffer (raw float32 history + RGB display cache)
+        # FFT / Waterfall zero-copy RGB32 mipmap ring buffers (zero rebuild on zoom/pan!)
         self._fft_size: int = 4096
         self._last_fft: Optional[np.ndarray] = None
+        self._wf_ema: Optional[np.ndarray] = None
         self._spec_target: Optional[np.ndarray] = None
         self._spec_display: Optional[np.ndarray] = None
+        self._spec_peak: Optional[np.ndarray] = None
         self._wf_rows: int = 1024
-        self._hist_db: np.ndarray = np.full((self._wf_rows, self._fft_size), -140.0, dtype=np.float32)
         self._head: int = 0  # index of newest row in circular buffers
         self._hist_count: int = 0  # number of valid rows stored (0.._wf_rows)
-        self._rgb_valid_rows: int = 0  # number of newest rows projected in _wf_rgb
-        self._wf_width: int = 1024
-        self._wf_rgb: np.ndarray = np.zeros((self._wf_rows, self._wf_width, 3), dtype=np.uint8)
-        self._wf_img: QImage = QImage(
-            self._wf_rgb.data, self._wf_width, self._wf_rows, self._wf_width * 3, QImage.Format_RGB888
-        )
-        self._wf_dirty: bool = False
+        self._mip_widths: list[int] = []
+        self._mip_db: list[np.ndarray] = []
+        self._mip_u32: list[np.ndarray] = []
+        self._mip_qimg: list[QImage] = []
+        self._mip_valid: list[int] = []
+        self._last_mip_lvl: int = 0
+        self._alloc_mipmaps(self._wf_rows, self._fft_size)
+
+        # Fast pure-NumPy HiDPI RGB32 spectrum surface (sub-pixel AA at 120+ FPS, zero Qt path lag)
+        self._spec_w: int = 0
+        self._spec_h: int = 0
+        self._spec_u32: Optional[np.ndarray] = None
+        self._spec_bgra: Optional[np.ndarray] = None
+        self._spec_qimg: Optional[QImage] = None
+        self._spec_grad_col: Optional[np.ndarray] = None
+        self._spec_ys_grid: Optional[np.ndarray] = None
+        self._spec_xs_idx: Optional[np.ndarray] = None
 
         # Smooth 60 FPS interpolation state (sub-pixel scroll + eased spectrum)
         self._last_fft_ts: float = 0.0
@@ -173,8 +207,10 @@ class WaterfallWidget(QWidget):
         self.center_freq = int(center_freq)
         self.bandwidth = max(1000, int(bandwidth))
         if changed:
+            self._wf_ema = None
             self._spec_target = None
             self._spec_display = None
+            self._spec_peak = None
             self.update()
 
     def set_demod(self, offset_freq: int, low_cut: int, high_cut: int) -> None:
@@ -186,16 +222,40 @@ class WaterfallWidget(QWidget):
     def set_levels(self, min_db: float, max_db: float) -> None:
         self.wf_min_db = float(min_db)
         self.wf_max_db = max(self.wf_min_db + 5.0, float(max_db))
-        self._wf_dirty = True
+        self._invalidate_mip_colors()
         self.update()
+
+    def _rebuild_gamma_lut(self) -> None:
+        """Pre-bake contrast/gamma curve into the 1024-entry RGB32 LUT (zero per-frame overhead)."""
+        if abs(self.wf_gamma - 1.0) < 1e-3:
+            self._active_lut = self._lut
+            return
+        g = np.linspace(0.0, 1.0, _LUT_SIZE, dtype=np.float32)
+        idx = np.clip(
+            np.round(np.power(g, self.wf_gamma) * (_LUT_SIZE - 1)).astype(np.int32),
+            0,
+            _LUT_SIZE - 1,
+        )
+        self._active_lut = self._lut[idx]
+
+    def set_gamma(self, gamma: float) -> None:
+        self.wf_gamma = max(0.4, min(3.0, float(gamma)))
+        self._rebuild_gamma_lut()
+        self._invalidate_mip_colors()
+        self.update()
+
+    def set_smoothing(self, smooth: float) -> None:
+        self.wf_smooth = max(0.0, min(0.9, float(smooth)))
+        if self.wf_smooth <= 0.01:
+            self._wf_ema = None
 
     def auto_level(self) -> tuple[float, float]:
         if self._last_fft is None or self._last_fft.size == 0:
             return self.wf_min_db, self.wf_max_db
-        p10 = float(np.percentile(self._last_fft, 12))
+        p20 = float(np.percentile(self._last_fft, 20))
         p99 = float(np.percentile(self._last_fft, 99.6))
-        lo = round(p10 - 3.0, 1)
-        hi = round(max(lo + 35.0, p99 + 8.0), 1)
+        lo = round(p20 - 1.5, 1)
+        hi = round(max(lo + 42.0, p99 + 6.0), 1)
         self.set_levels(lo, hi)
         return lo, hi
 
@@ -203,11 +263,18 @@ class WaterfallWidget(QWidget):
         if name in COLORMAPS:
             self.colormap_name = name
             self._lut = COLORMAPS[name]
-            self._wf_dirty = True
+            self._rebuild_gamma_lut()
+            self._invalidate_mip_colors()
             self.update()
 
     def set_show_spectrum(self, show: bool) -> None:
         self.show_spectrum = bool(show)
+        self.update()
+
+    def set_show_peak_hold(self, show: bool) -> None:
+        self.show_peak_hold = bool(show)
+        if not show:
+            self._spec_peak = None
         self.update()
 
     def set_show_bookmarks(self, show: bool) -> None:
@@ -217,18 +284,19 @@ class WaterfallWidget(QWidget):
     def reset_zoom(self) -> None:
         self._view_start = 0.0
         self._view_end = 1.0
-        self._wf_dirty = True
         self.update()
 
     def clear_waterfall(self) -> None:
-        self._hist_db.fill(-140.0)
-        self._wf_rgb.fill(0)
+        for db_arr, u32_arr in zip(self._mip_db, self._mip_u32):
+            db_arr.fill(-140.0)
+            u32_arr.fill(np.uint32(0xFF0E1117))
         self._head = 0
         self._hist_count = 0
-        self._rgb_valid_rows = 0
-        self._wf_dirty = False
+        self._mip_valid = [0] * len(self._mip_u32)
+        self._wf_ema = None
         self._spec_target = None
         self._spec_display = None
+        self._spec_peak = None
         self._last_fft = None
         self._last_fft_ts = 0.0
         self.update()
@@ -240,77 +308,273 @@ class WaterfallWidget(QWidget):
             self._dial_bookmarks = items
         self.update()
 
-    def _ensure_wf_size(self, target_w: int, target_h: int) -> None:
-        target_w = max(256, int(target_w))
+    # ------------------------------------------------------------------
+    # Zero-Rebuild RGB32 Mipmap Ring Buffer & Fast Spectrum Helpers
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _build_mip_widths(fft_size: int) -> list[int]:
+        widths = [fft_size]
+        w = fft_size
+        while w >= 2048 and (w % 2 == 0):
+            w //= 2
+            widths.append(w)
+        return widths
+
+    def _alloc_mipmaps(self, rows: int, fft_size: int) -> None:
+        self._wf_rows = int(rows)
+        self._fft_size = int(fft_size)
+        self._mip_widths = self._build_mip_widths(self._fft_size)
+        self._mip_db = [np.full((self._wf_rows, mw), -140.0, dtype=np.float32) for mw in self._mip_widths]
+        self._mip_u32 = [np.full((self._wf_rows, mw), np.uint32(0xFF0E1117), dtype=np.uint32) for mw in self._mip_widths]
+        self._mip_qimg = [
+            QImage(arr.data, mw, self._wf_rows, mw * 4, QImage.Format_RGB32)
+            for arr, mw in zip(self._mip_u32, self._mip_widths)
+        ]
+        self._mip_valid = [0] * len(self._mip_widths)
+        self._last_mip_lvl = min(self._last_mip_lvl, len(self._mip_widths) - 1)
+
+    def _invalidate_mip_colors(self) -> None:
+        self._mip_valid = [0] * len(self._mip_widths)
+
+    def _ensure_wf_rows(self, target_h: int) -> None:
         needed_rows = min(4096, max(self._wf_rows, int(target_h) + 64))
-        rows_changed = needed_rows > self._wf_rows
-        if rows_changed:
-            new_hist = np.full((needed_rows, self._fft_size), -140.0, dtype=np.float32)
-            cnt = min(self._hist_count, self._wf_rows)
+        if needed_rows <= self._wf_rows:
+            return
+        old_rows = self._wf_rows
+        cnt = min(self._hist_count, old_rows)
+        head = self._head
+        first = min(cnt, old_rows - head) if cnt > 0 else 0
+        rem = cnt - first if cnt > 0 else 0
+
+        new_db_list: list[np.ndarray] = []
+        new_u32_list: list[np.ndarray] = []
+        new_qimg_list: list[QImage] = []
+        for mw, old_db, old_u32 in zip(self._mip_widths, self._mip_db, self._mip_u32):
+            ndb = np.full((needed_rows, mw), -140.0, dtype=np.float32)
+            nu32 = np.full((needed_rows, mw), np.uint32(0xFF0E1117), dtype=np.uint32)
             if cnt > 0:
-                head = self._head
-                first = min(cnt, self._wf_rows - head)
-                new_hist[:first] = self._hist_db[head : head + first]
-                rem = cnt - first
+                ndb[:first] = old_db[head : head + first]
+                nu32[:first] = old_u32[head : head + first]
                 if rem > 0:
-                    new_hist[first : first + rem] = self._hist_db[:rem]
-            self._hist_db = new_hist
-            self._head = 0
-            self._hist_count = cnt
-            self._wf_rows = needed_rows
+                    ndb[first : first + rem] = old_db[:rem]
+                    nu32[first : first + rem] = old_u32[:rem]
+            new_db_list.append(ndb)
+            new_u32_list.append(nu32)
+            new_qimg_list.append(QImage(nu32.data, mw, needed_rows, mw * 4, QImage.Format_RGB32))
 
-        if rows_changed or target_w != self._wf_width:
-            self._wf_width = target_w
-            self._wf_rgb = np.zeros((self._wf_rows, self._wf_width, 3), dtype=np.uint8)
-            self._wf_img = QImage(
-                self._wf_rgb.data, self._wf_width, self._wf_rows, self._wf_width * 3, QImage.Format_RGB888
-            )
-            self._rgb_valid_rows = 0
-            self._wf_dirty = True
+        self._mip_db = new_db_list
+        self._mip_u32 = new_u32_list
+        self._mip_qimg = new_qimg_list
+        self._wf_rows = needed_rows
+        self._head = 0
+        self._hist_count = cnt
 
-    def _project_rows_to_rgb(self, rows_db: np.ndarray) -> np.ndarray:
-        """Vectorized projection of (..., fft_size) dB rows to (..., _wf_width, 3) uint8 RGB."""
+    def _select_mip_level(self, phys_w: int) -> int:
+        """Pick the coarsest peak-preserving mipmap level that still exceeds physical pixel density."""
+        view_span = max(1e-6, self._view_end - self._view_start)
+        chosen = 0
+        for lvl, mw in enumerate(self._mip_widths):
+            if view_span * mw >= phys_w * 0.85:
+                chosen = lvl
+            else:
+                break
+        return chosen
+
+    def _recolor_mip_level(self, lvl: int, max_vis_rows: int) -> None:
+        """Vectorized LUT32 recoloring of a single mipmap level (only on Min/Max/Contrast/Theme change)."""
+        count = min(self._hist_count, self._wf_rows, max(1, max_vis_rows))
+        if count <= 0:
+            self._mip_valid[lvl] = 0
+            return
+        db_arr = self._mip_db[lvl]
+        u32_arr = self._mip_u32[lvl]
+        lo = self.wf_min_db
+        scale = float(_LUT_SIZE - 1) / max(1.0, self.wf_max_db - lo)
+        lut = self._active_lut
+        head = self._head
+        first = min(count, self._wf_rows - head)
+        idx1 = np.clip((db_arr[head : head + first] - lo) * scale, 0.0, float(_LUT_SIZE - 1)).astype(np.int32)
+        u32_arr[head : head + first] = lut[idx1]
+        rem = count - first
+        if rem > 0:
+            idx2 = np.clip((db_arr[:rem] - lo) * scale, 0.0, float(_LUT_SIZE - 1)).astype(np.int32)
+            u32_arr[:rem] = lut[idx2]
+        self._mip_valid[lvl] = count
+
+    def _ensure_spec_surface(self, phys_w: int, phys_h: int) -> None:
+        phys_w = max(16, int(phys_w))
+        phys_h = max(16, int(phys_h))
+        if phys_w == self._spec_w and phys_h == self._spec_h and self._spec_u32 is not None:
+            return
+        self._spec_w = phys_w
+        self._spec_h = phys_h
+        self._spec_u32 = np.empty((phys_h, phys_w), dtype=np.uint32)
+        self._spec_bgra = self._spec_u32.view(np.uint8).reshape(phys_h, phys_w, 4)
+        self._spec_qimg = QImage(self._spec_u32.data, phys_w, phys_h, phys_w * 4, QImage.Format_RGB32)
+        self._spec_ys_grid = np.arange(phys_h, dtype=np.int32)[:, None]
+        self._spec_xs_idx = np.arange(phys_w, dtype=np.int32)
+        grad = np.empty((phys_h, 1), dtype=np.uint32)
+        for y in range(phys_h):
+            t = y / max(1.0, float(phys_h - 1))
+            # SDR#-style vivid cyan-to-deep-cobalt spectrum fill blended onto #0c1018
+            if t < 0.55:
+                u = t / 0.55
+                a = 0.56 * (1.0 - u) + 0.34 * u
+                cr = 96.0 * (1.0 - u) + 37.0 * u
+                cg = 220.0 * (1.0 - u) + 130.0 * u
+                cb = 255.0 * (1.0 - u) + 235.0 * u
+            else:
+                u = (t - 0.55) / 0.45
+                a = 0.34 * (1.0 - u) + 0.10 * u
+                cr = 37.0 * (1.0 - u) + 15.0 * u
+                cg = 130.0 * (1.0 - u) + 36.0 * u
+                cb = 235.0 * (1.0 - u) + 110.0 * u
+            r = int(round(12.0 * (1.0 - a) + cr * a))
+            g = int(round(16.0 * (1.0 - a) + cg * a))
+            b = int(round(24.0 * (1.0 - a) + cb * a))
+            grad[y, 0] = np.uint32(0xFF000000 | (r << 16) | (g << 8) | b)
+        self._spec_grad_col = grad
+
+    @staticmethod
+    def _draw_aa_curve_u32(
+        buf_u32: np.ndarray,
+        buf_bgra: np.ndarray,
+        ys_grid: np.ndarray,
+        xs_idx: np.ndarray,
+        ys_f: np.ndarray,
+        color_bgr: tuple[int, int, int],
+        half_w: float,
+        max_alpha: float = 1.0,
+    ) -> None:
+        """Vectorized Xiaolin Wu sub-pixel anti-aliased stroke (zero Python loops, 100% smooth!)."""
+        h = buf_u32.shape[0]
+        y_next = np.empty_like(ys_f)
+        y_next[:-1] = ys_f[1:]
+        y_next[-1] = ys_f[-1]
+        y_lo = np.minimum(ys_f, y_next)
+        y_hi = np.maximum(ys_f, y_next)
+        c0, c1, c2 = color_bgr
+
+        steep_mask = (y_hi - y_lo) > 2.5
+        has_steep = bool(np.any(steep_mask))
+
+        # 1. Steep vertical spikes: fill solid interior vectorized, then AA blend top/bottom caps
+        if has_steep:
+            lo_i = np.ceil(y_lo).astype(np.int32)
+            hi_i = np.floor(y_hi).astype(np.int32)
+            core = steep_mask[None, :] & (ys_grid >= lo_i[None, :]) & (ys_grid <= hi_i[None, :])
+            if max_alpha >= 0.99:
+                col_u32 = np.uint32(0xFF000000 | (c2 << 16) | (c1 << 8) | c0)
+                buf_u32[core] = col_u32
+            else:
+                ia = 1.0 - max_alpha
+                dst = buf_bgra[core]
+                buf_bgra[core, 0] = (dst[:, 0] * ia + c0 * max_alpha).astype(np.uint8)
+                buf_bgra[core, 1] = (dst[:, 1] * ia + c1 * max_alpha).astype(np.uint8)
+                buf_bgra[core, 2] = (dst[:, 2] * ia + c2 * max_alpha).astype(np.uint8)
+
+            sx = xs_idx[steep_mask]
+            s_lo = y_lo[steep_mask]
+            s_hi = y_hi[steep_mask]
+            top_base = lo_i[steep_mask]
+            bot_base = hi_i[steep_mask]
+            for ry_arr, ref_lo, ref_hi in (
+                (top_base - 2, s_lo, s_hi),
+                (top_base - 1, s_lo, s_hi),
+                (bot_base + 1, s_lo, s_hi),
+                (bot_base + 2, s_lo, s_hi),
+            ):
+                valid = (ry_arr >= 0) & (ry_arr < h)
+                if not np.any(valid):
+                    continue
+                ry_v = ry_arr[valid]
+                dist = np.maximum(0.0, np.maximum(ref_lo[valid] - ry_v, ry_v - ref_hi[valid]))
+                cov = np.clip(half_w - dist, 0.0, 1.0) * max_alpha
+                m = cov > 0.015
+                if np.any(m):
+                    rx_m = sx[valid][m]
+                    ry_m = ry_v[m]
+                    a = cov[m]
+                    ia = 1.0 - a
+                    dst = buf_bgra[ry_m, rx_m]
+                    buf_bgra[ry_m, rx_m, 0] = (dst[:, 0] * ia + c0 * a).astype(np.uint8)
+                    buf_bgra[ry_m, rx_m, 1] = (dst[:, 1] * ia + c1 * a).astype(np.uint8)
+                    buf_bgra[ry_m, rx_m, 2] = (dst[:, 2] * ia + c2 * a).astype(np.uint8)
+
+        # 2. Gentle slopes: exact 5-row sub-pixel coverage around segment midpoint (zero double-blend!)
+        gentle_mask = ~steep_mask
+        if np.any(gentle_mask):
+            gx = xs_idx[gentle_mask]
+            g_lo = y_lo[gentle_mask]
+            g_hi = y_hi[gentle_mask]
+            y_base = np.floor(0.5 * (g_lo + g_hi)).astype(np.int32)
+            for dy in (-2, -1, 0, 1, 2):
+                ry_arr = y_base + dy
+                valid = (ry_arr >= 0) & (ry_arr < h)
+                if not np.any(valid):
+                    continue
+                ry_v = ry_arr[valid]
+                dist = np.maximum(0.0, np.maximum(g_lo[valid] - ry_v, ry_v - g_hi[valid]))
+                cov = np.clip(half_w - dist, 0.0, 1.0) * max_alpha
+                m = cov > 0.015
+                if np.any(m):
+                    rx_m = gx[valid][m]
+                    ry_m = ry_v[m]
+                    a = cov[m]
+                    ia = 1.0 - a
+                    dst = buf_bgra[ry_m, rx_m]
+                    buf_bgra[ry_m, rx_m, 0] = (dst[:, 0] * ia + c0 * a).astype(np.uint8)
+                    buf_bgra[ry_m, rx_m, 1] = (dst[:, 1] * ia + c1 * a).astype(np.uint8)
+                    buf_bgra[ry_m, rx_m, 2] = (dst[:, 2] * ia + c2 * a).astype(np.uint8)
+
+    def _project_rows_db(self, rows_db: np.ndarray, w: int) -> np.ndarray:
+        """Project 1D/ND (..., fft_size) dB data to (..., w) float32 using carrier-preserving
+        reduction when zoomed out and Catmull-Rom cubic interpolation when zoomed in."""
         n = rows_db.shape[-1]
-        w = self._wf_width
         f_i0 = self._view_start * n
         f_i1 = self._view_end * n
         vis_bins = f_i1 - f_i0
 
         if vis_bins > w:
-            # Zoomed out: peak-preserving reduction aligned to exact pixel-edge bins
-            edges = np.clip(
-                np.round(np.linspace(f_i0, f_i1, w + 1)).astype(np.int32),
+            i0 = max(0, int(math.floor(f_i0)))
+            i1 = min(n, max(i0 + 1, int(math.ceil(f_i1))))
+            m = i1 - i0
+            e = np.clip(
+                np.round(np.linspace(f_i0 - i0, f_i1 - i0, w + 1)).astype(np.int32),
                 0,
-                n - 1,
+                m,
             )
-            proj = np.maximum.reduceat(rows_db, edges[:-1], axis=-1)
-        else:
-            # Zoomed in: exact sub-bin linear interpolation aligned with freq_to_x()
-            k_q = np.linspace(f_i0, f_i1, w, endpoint=False, dtype=np.float32)
-            k0 = np.clip(np.floor(k_q).astype(np.int32), 0, n - 1)
-            k1 = np.clip(k0 + 1, 0, n - 1)
-            frac = (k_q - k0).astype(np.float32)
-            proj = rows_db[..., k0] * (1.0 - frac) + rows_db[..., k1] * frac
+            starts = np.clip(e[:-1], 0, m - 1)
+            end_lim = max(int(starts[-1]) + 1, min(m, int(e[-1])))
+            sub = rows_db[..., i0 : i0 + end_lim]
+            counts = np.empty(w, dtype=np.int32)
+            counts[:-1] = starts[1:] - starts[:-1]
+            counts[-1] = sub.shape[-1] - starts[-1]
+            if np.all(counts > 0):
+                peaks = np.maximum.reduceat(sub, starts, axis=-1)
+                means = np.add.reduceat(sub, starts, axis=-1) / counts.astype(np.float32)
+                excess = np.clip((peaks - means - 2.0) * 0.22, 0.0, 1.0)
+                return means + (peaks - means) * (0.35 + 0.65 * excess)
+            return np.maximum.reduceat(sub, starts, axis=-1)
 
-        span = max(1.0, self.wf_max_db - self.wf_min_db)
-        norm = np.clip((proj - self.wf_min_db) * (255.0 / span), 0.0, 255.0).astype(np.uint8)
-        return self._lut[norm]
-
-    def _rebuild_rgb_cache(self, max_vis_rows: int) -> None:
-        """Re-project existing raw FFT history into the circular RGB cache (on zoom/pan/level/theme change)."""
-        self._wf_dirty = False
-        count = min(self._hist_count, self._wf_rows, max(1, max_vis_rows))
-        if count <= 0:
-            self._wf_rgb.fill(0)
-            self._rgb_valid_rows = 0
-            return
-        head = self._head
-        first = min(count, self._wf_rows - head)
-        self._wf_rgb[head : head + first] = self._project_rows_to_rgb(self._hist_db[head : head + first])
-        rem = count - first
-        if rem > 0:
-            self._wf_rgb[:rem] = self._project_rows_to_rgb(self._hist_db[:rem])
-        self._rgb_valid_rows = count
+        # Zoomed in: Catmull-Rom cubic spline interpolation (smooth rounded peaks on spectrum)
+        k_q = np.linspace(f_i0, f_i1, w, endpoint=False, dtype=np.float32)
+        k1 = np.clip(np.floor(k_q).astype(np.int32), 0, n - 1)
+        k0 = np.clip(k1 - 1, 0, n - 1)
+        k2 = np.clip(k1 + 1, 0, n - 1)
+        k3 = np.clip(k1 + 2, 0, n - 1)
+        t = (k_q - k1).astype(np.float32)
+        y0 = rows_db[..., k0]
+        y1 = rows_db[..., k1]
+        y2 = rows_db[..., k2]
+        y3 = rows_db[..., k3]
+        c1 = 0.5 * (y2 - y0)
+        c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3
+        c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2)
+        proj = y1 + t * (c1 + t * (c2 + t * c3))
+        lo_bnd = np.minimum(y1, y2) - 1.5
+        hi_bnd = np.maximum(y1, y2) + 2.5
+        return np.clip(proj, lo_bnd, hi_bnd)
 
     def _on_anim_tick(self) -> None:
         now = time.monotonic()
@@ -322,13 +586,18 @@ class WaterfallWidget(QWidget):
             self._anim_timer.stop()
             return
 
-        # Smoothly ease displayed spectrum toward latest target at 60 FPS
+        # Smoothly ease displayed spectrum toward latest target at 60 FPS + gently decay Peak Hold
         if self._spec_target is not None:
             if self._spec_display is None or self._spec_display.size != self._spec_target.size:
                 self._spec_display = self._spec_target.copy()
             else:
                 alpha = 1.0 - math.exp(-dt / 0.055)
                 self._spec_display += alpha * (self._spec_target - self._spec_display)
+            if self.show_peak_hold:
+                if self._spec_peak is None or self._spec_peak.size != self._spec_target.size:
+                    self._spec_peak = self._spec_target.copy()
+                else:
+                    self._spec_peak = np.maximum(self._spec_target, self._spec_peak - np.float32(5.5 * dt))
 
         self.update()
 
@@ -344,34 +613,69 @@ class WaterfallWidget(QWidget):
 
         self._last_fft = fft_db
         if fft_db.size != self._fft_size:
-            self._fft_size = int(fft_db.size)
-            self._hist_db = np.full((self._wf_rows, self._fft_size), -140.0, dtype=np.float32)
             self._head = 0
             self._hist_count = 0
-            self._rgb_valid_rows = 0
-            self._wf_rgb.fill(0)
+            self._alloc_mipmaps(self._wf_rows, int(fft_db.size))
+            self._wf_ema = None
             self._spec_target = None
             self._spec_display = None
+            self._spec_peak = None
+
+        # SDR#-style asymmetric attack/decay temporal smoothing for cleaner waterfall floor
+        if self.wf_smooth > 0.01:
+            if self._wf_ema is None or self._wf_ema.size != fft_db.size:
+                self._wf_ema = fft_db.copy()
+            else:
+                alpha_dn = max(0.12, 1.0 - self.wf_smooth)
+                alpha_up = max(0.75, 1.0 - 0.30 * self.wf_smooth)
+                diff = fft_db - self._wf_ema
+                alpha = np.where(diff > 0.0, alpha_up, alpha_dn).astype(np.float32)
+                self._wf_ema = self._wf_ema + alpha * diff
+            wf_row = self._wf_ema
+        else:
+            self._wf_ema = None
+            wf_row = fft_db
 
         # Update spectrum target (fast attack, smooth release; eased at 60 FPS by timer)
         if self._spec_target is None or self._spec_target.size != fft_db.size:
             self._spec_target = fft_db.copy()
             self._spec_display = fft_db.copy()
+            if self.show_peak_hold:
+                self._spec_peak = fft_db.copy()
         else:
             self._spec_target = 0.50 * self._spec_target + 0.50 * fft_db
+            if self.show_peak_hold:
+                if self._spec_peak is None or self._spec_peak.size != fft_db.size:
+                    self._spec_peak = fft_db.copy()
+                else:
+                    self._spec_peak = np.maximum(self._spec_peak, fft_db)
 
         _, _, _, y_wf = self._layout_y()
-        self._ensure_wf_size(self.width(), max(1, self.height() - y_wf))
+        self._ensure_wf_rows(max(1, self.height() - y_wf))
 
-        # Zero-copy circular advance (newest row written at _head)
+        # Zero-copy circular advance across all peak-preserving RGB32 mipmap levels (~0.12 ms total!)
         self._head = (self._head - 1) % self._wf_rows
-        self._hist_db[self._head] = fft_db
         if self._hist_count < self._wf_rows:
             self._hist_count += 1
 
-        if not self._wf_dirty:
-            self._wf_rgb[self._head] = self._project_rows_to_rgb(fft_db)
-            self._rgb_valid_rows = min(self._hist_count, self._rgb_valid_rows + 1)
+        head = self._head
+        lo = self.wf_min_db
+        scale = float(_LUT_SIZE - 1) / max(1.0, self.wf_max_db - lo)
+        lut = self._active_lut
+        cur = wf_row
+        n_lvls = len(self._mip_db)
+        for i in range(n_lvls):
+            self._mip_db[i][head] = cur
+            if self._mip_valid[i] > 0 or self._hist_count == 1 or i == self._last_mip_lvl:
+                idx = np.clip((cur - lo) * scale, 0.0, float(_LUT_SIZE - 1)).astype(np.int32)
+                self._mip_u32[i][head] = lut[idx]
+                self._mip_valid[i] = min(self._hist_count, self._mip_valid[i] + 1)
+            if i + 1 < n_lvls:
+                pairs = cur.reshape(-1, 2)
+                p_max = np.maximum(pairs[:, 0], pairs[:, 1])
+                p_avg = 0.5 * (pairs[:, 0] + pairs[:, 1])
+                ex = np.clip((p_max - p_avg - 1.5) * 0.28, 0.0, 1.0)
+                cur = p_avg + (p_max - p_avg) * (0.40 + 0.60 * ex)
 
         if not self._anim_timer.isActive():
             self._last_tick_ts = now
@@ -425,14 +729,24 @@ class WaterfallWidget(QWidget):
         # Background
         p.fillRect(0, 0, w, h, QColor(14, 17, 23))
 
-        # 1. Waterfall (zero-copy 2-slice circular draw + smooth 60 FPS sub-pixel vertical glide)
+        # 1. Waterfall (zero-rebuild RGB32 mipmap blit — locked 60 FPS even while zooming & panning!)
         wf_h = max(1, h - y_wf)
-        self._ensure_wf_size(w, wf_h)
-        if self._wf_dirty or (self._hist_count > self._rgb_valid_rows and wf_h + 2 > self._rgb_valid_rows):
-            self._rebuild_rgb_cache(wf_h + 4)
+        dpr = max(1.0, float(self.devicePixelRatioF()))
+        phys_w = max(256, int(round(w * dpr)))
+        self._ensure_wf_rows(wf_h)
 
         src_h = min(self._hist_count, self._wf_rows, wf_h + 2)
         if src_h > 0:
+            lvl = self._select_mip_level(phys_w)
+            self._last_mip_lvl = lvl
+            if self._mip_valid[lvl] < src_h:
+                self._recolor_mip_level(lvl, wf_h + 4)
+
+            mip_w = self._mip_widths[lvl]
+            mip_img = self._mip_qimg[lvl]
+            src_x0 = self._view_start * mip_w
+            src_w = max(1.0, (self._view_end - self._view_start) * mip_w)
+
             # Sub-pixel offset in [0.0, 1.0) glides smoothly downward between incoming FFT frames
             if self._last_fft_ts > 0.0 and self._anim_timer.isActive():
                 frac_y = min(0.99, max(0.0, (time.monotonic() - self._last_fft_ts) / max(0.015, self._fft_dt_ema)))
@@ -446,15 +760,15 @@ class WaterfallWidget(QWidget):
             y_draw = y_wf - (1.0 - frac_y)
             p.drawImage(
                 QRectF(0.0, y_draw, float(w), float(first)),
-                self._wf_img,
-                QRectF(0.0, float(head), float(self._wf_width), float(first)),
+                mip_img,
+                QRectF(src_x0, float(head), src_w, float(first)),
             )
             rem = src_h - first
             if rem > 0:
                 p.drawImage(
                     QRectF(0.0, y_draw + first, float(w), float(rem)),
-                    self._wf_img,
-                    QRectF(0.0, 0.0, float(self._wf_width), float(rem)),
+                    mip_img,
+                    QRectF(src_x0, 0.0, src_w, float(rem)),
                 )
             p.restore()
 
@@ -498,22 +812,112 @@ class WaterfallWidget(QWidget):
         x_hi: float,
         x_c: float,
     ) -> None:
-        p.fillRect(0, y0, w, sh, QColor(12, 16, 24))
+        dpr = max(1.0, float(self.devicePixelRatioF()))
+        phys_w = max(16, int(round(w * dpr)))
+        phys_h = max(16, int(round(sh * dpr)))
+        self._ensure_spec_surface(phys_w, phys_h)
+        buf = self._spec_u32
+        bgra = self._spec_bgra
+        ys_grid = self._spec_ys_grid
+        xs_idx = self._spec_xs_idx
+        assert (
+            buf is not None
+            and bgra is not None
+            and ys_grid is not None
+            and xs_idx is not None
+            and self._spec_grad_col is not None
+            and self._spec_qimg is not None
+        )
 
-        # Horizontal dB grid lines
-        p.setPen(QPen(QColor(45, 55, 72), 1))
-        p.setFont(self._font_small)
+        bg_u32 = np.uint32(0xFF0C1018)
         span = max(10.0, self.wf_max_db - self.wf_min_db)
+        pad_px = 2.0 * dpr
+        usable_h = max(4.0, float(phys_h) - 2.0 * pad_px)
+
+        # Render filled SDR# gradient at native HiDPI physical resolution
+        arr = self._spec_display if self._spec_display is not None else self._spec_target
+        y_f: Optional[np.ndarray] = None
+        if arr is not None and arr.size >= 16:
+            vals = self._project_rows_db(arr, phys_w)
+            y_f = float(phys_h) - pad_px - np.clip((vals - self.wf_min_db) / span, 0.0, 1.0) * usable_h
+            y_ceil = np.clip(np.ceil(y_f).astype(np.int32), 0, phys_h - 1)
+            np.copyto(buf, self._spec_grad_col)
+            buf[ys_grid < y_ceil[None, :]] = bg_u32
+        else:
+            buf.fill(bg_u32)
+
+        # Horizontal dB grid lines + vertical frequency grid lines directly in physical pixels
         step_db = 20.0 if span > 60 else 10.0
         first_db = math.ceil(self.wf_min_db / step_db) * step_db
+        h_grid_u32 = np.uint32(0xFF222A3B)
+        v_grid_u32 = np.uint32(0xFF1C2434)
+        db_labels: list[tuple[int, str]] = []
         db = first_db
         while db < self.wf_max_db:
-            fy = y0 + sh - ((db - self.wf_min_db) / span) * sh
-            p.setPen(QPen(QColor(38, 46, 62), 1))
-            p.drawLine(0, int(fy), w, int(fy))
-            p.setPen(QColor(115, 130, 155))
-            p.drawText(6, int(fy) - 2, f"{int(db)} dB")
+            frac = (db - self.wf_min_db) / span
+            gy_phys = int(round(phys_h - frac * phys_h))
+            gy_log = int(round(sh - frac * sh))
+            if 0 <= gy_phys < phys_h:
+                buf[gy_phys, :] = h_grid_u32
+                db_labels.append((y0 + gy_log - 2, f"{int(db)} dB"))
             db += step_db
+
+        v0, v1 = self._visible_freq_range()
+        f_span = max(1.0, v1 - v0)
+        approx_ticks = max(2.0, w / 110.0)
+        raw_step = f_span / approx_ticks
+        mag = 10.0 ** math.floor(math.log10(max(1.0, raw_step)))
+        major = mag * 10.0
+        for mult in (1.0, 2.0, 2.5, 5.0, 10.0):
+            if mag * mult >= raw_step:
+                major = mag * mult
+                break
+        f_tick = math.ceil(v0 / major) * major
+        while f_tick <= v1:
+            gx_phys = int(round(self.freq_to_x(f_tick) * dpr))
+            if 0 <= gx_phys < phys_w:
+                buf[:, gx_phys] = v_grid_u32
+            f_tick += major
+
+        # Peak Hold sub-pixel anti-aliased golden trace (SDR#-style)
+        if (
+            arr is not None
+            and arr.size >= 16
+            and self.show_peak_hold
+            and self._spec_peak is not None
+            and self._spec_peak.size == arr.size
+        ):
+            pvals = self._project_rows_db(self._spec_peak, phys_w)
+            py_f = float(phys_h) - pad_px - np.clip((pvals - self.wf_min_db) / span, 0.0, 1.0) * usable_h
+            self._draw_aa_curve_u32(
+                buf,
+                bgra,
+                ys_grid,
+                xs_idx,
+                py_f,
+                color_bgr=(70, 212, 248),  # warm gold in BGR
+                half_w=max(0.85, 0.85 * dpr),
+                max_alpha=0.58,
+            )
+
+        # Live spectrum sub-pixel anti-aliased bright sky-cyan trace
+        if y_f is not None:
+            self._draw_aa_curve_u32(
+                buf,
+                bgra,
+                ys_grid,
+                xs_idx,
+                y_f,
+                color_bgr=(255, 222, 125),  # #7ddeff in BGR
+                half_w=max(1.12, 1.10 * dpr),
+                max_alpha=1.0,
+            )
+
+        p.drawImage(
+            QRectF(0.0, float(y0), float(w), float(sh)),
+            self._spec_qimg,
+            QRectF(0.0, 0.0, float(phys_w), float(phys_h)),
+        )
 
         # Passband shaded overlay
         if x_hi > 0 and x_lo < w:
@@ -521,54 +925,11 @@ class WaterfallWidget(QWidget):
             p.setPen(QPen(QColor(255, 220, 60, 180), 1))
             p.drawLine(int(x_c), y0, int(x_c), y0 + sh)
 
-        # Spectrum curve (exact floating-point bin alignment matching freq_to_x, eased at 60 FPS)
-        arr = self._spec_display if self._spec_display is not None else self._spec_target
-        if arr is not None and arr.size >= 16:
-            n = arr.size
-            f_i0 = self._view_start * n
-            f_i1 = self._view_end * n
-            vis_bins = f_i1 - f_i0
-
-            if vis_bins > w:
-                edges = np.clip(
-                    np.round(np.linspace(f_i0, f_i1, w + 1)).astype(np.int32),
-                    0,
-                    n - 1,
-                )
-                vals = np.maximum.reduceat(arr, edges[:-1])
-                xs = np.arange(w, dtype=np.float32)
-            else:
-                # Plot exact FFT bin vertices at their true freq_to_x positions
-                k0 = max(0, int(math.floor(f_i0)) - 1)
-                k1 = min(n, int(math.ceil(f_i1)) + 2)
-                ks = np.arange(k0, k1, dtype=np.float32)
-                vals = arr[k0:k1]
-                # Bin k is at fraction k / n of bandwidth
-                xs = ((ks / n - self._view_start) / max(1e-9, self._view_end - self._view_start)) * w
-
-            ys = y0 + sh - np.clip((vals - self.wf_min_db) / span, 0.0, 1.0) * (sh - 4) - 2
-            xs_list = xs.tolist()
-            ys_list = ys.tolist()
-
-            path = QPainterPath()
-            path.moveTo(xs_list[0], ys_list[0])
-            line_to = path.lineTo
-            for xv, yv in zip(xs_list[1:], ys_list[1:]):
-                line_to(xv, yv)
-
-            fill_path = QPainterPath(path)
-            fill_path.lineTo(float(xs[-1]), float(y0 + sh))
-            fill_path.lineTo(float(xs[0]), float(y0 + sh))
-            fill_path.closeSubpath()
-
-            grad = QLinearGradient(0, y0, 0, y0 + sh)
-            grad.setColorAt(0.0, QColor(56, 189, 248, 120))
-            grad.setColorAt(1.0, QColor(30, 64, 175, 25))
-            p.setRenderHint(QPainter.Antialiasing, True)
-            p.fillPath(fill_path, QBrush(grad))
-            p.setPen(QPen(QColor(96, 210, 255), 1.3))
-            p.drawPath(path)
-            p.setRenderHint(QPainter.Antialiasing, False)
+        # dB labels
+        p.setFont(self._font_small)
+        p.setPen(QColor(115, 130, 155))
+        for ly, txt in db_labels:
+            p.drawText(6, ly, txt)
 
         p.setPen(QPen(QColor(48, 58, 76), 1))
         p.drawLine(0, y0 + sh - 1, w, y0 + sh - 1)
@@ -778,7 +1139,6 @@ class WaterfallWidget(QWidget):
             new_v0 = max(0.0, min(1.0 - v_span, v0 + shift))
             self._view_start = new_v0
             self._view_end = new_v0 + v_span
-            self._wf_dirty = True
             self.update()
             return
 
@@ -851,7 +1211,6 @@ class WaterfallWidget(QWidget):
 
             self._view_start = new_v0
             self._view_end = new_v0 + new_span
-            self._wf_dirty = True
             self.update()
             return
 

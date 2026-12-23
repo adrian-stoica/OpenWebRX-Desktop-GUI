@@ -54,6 +54,7 @@ MODE_DEFAULTS: dict[str, tuple[int, int]] = {
     "cw": (650, 950),
     "nfm": (-4000, 4000),
     "wfm": (-75000, 75000),
+    "iq": (-4500, 4500),  # True Binaural ISB (L: LSB, R: USB) via 48 kHz complex I/Q
 }
 
 TUNING_STEPS = [10, 50, 100, 500, 1000, 2500, 3125, 5000, 6250, 9000, 10000, 12500, 25000]
@@ -422,9 +423,12 @@ class MainWindow(QMainWindow):
             "auto_connect": True,
             "colormap": self.cmap_combo.currentText(),
             "show_spectrum": self.spec_chk.isChecked(),
+            "show_peak_hold": self.peak_chk.isChecked(),
             "show_bookmarks": self.bm_chk.isChecked(),
             "wf_min": self.wf_min_slider.value(),
             "wf_max": self.wf_max_slider.value(),
+            "wf_gamma": self.wf_gamma_slider.value(),
+            "wf_smooth": self.wf_smooth_slider.value(),
             "dsp": p.__dict__,
             "audio_device_name": self.dev_combo.currentText(),
             "cw_auto_pitch": self.cw_auto_pitch_chk.isChecked(),
@@ -781,6 +785,18 @@ class MainWindow(QMainWindow):
             mode_grid.addWidget(btn, idx // 4, idx % 4)
         rxl.addLayout(mode_grid)
 
+        # True Binaural ISB / Stereo Synchronous AM Toggle (L = LSB, R = USB via server I/Q stream)
+        self.binaural_btn = QPushButton("Binaural ISB (L: LSB | R: USB)")
+        self.binaural_btn.setCheckable(True)
+        self.binaural_btn.setToolTip(
+            "True Stereo Binaural reception (SDR#-style) from server 48 kHz I/Q stream:\n"
+            "• Routes Lower Sideband (LSB) to Left ear and Upper Sideband (USB) to Right ear\n"
+            "• Auto-locks AM carriers (Stereo Synchronous AM) to beat selective fading (QSB)\n"
+            "• On CW/SSB without a carrier, signals below center go Left and above center go Right"
+        )
+        self.binaural_btn.clicked.connect(self._on_binaural_clicked)
+        rxl.addWidget(self.binaural_btn)
+
         # Dynamic Server Digital Voice & Broadcast Selector (DMR, D-STAR, YSF, NXDN, P25, M17, FreeDV, DRM, DAB...)
         self.dv_row_widget = QWidget()
         dv_lay = QVBoxLayout(self.dv_row_widget)
@@ -1035,6 +1051,28 @@ class MainWindow(QMainWindow):
         max_row.addWidget(self.wf_max_lbl)
         wfl.addLayout(max_row)
 
+        gamma_row = QHBoxLayout()
+        gamma_row.addWidget(QLabel("Contrast:"))
+        self.wf_gamma_slider = QSlider(Qt.Horizontal)
+        self.wf_gamma_slider.setRange(50, 250)  # 0.50 .. 2.50 gamma
+        self.wf_gamma_slider.setValue(135)
+        self.wf_gamma_lbl = QLabel("1.35")
+        self.wf_gamma_lbl.setFixedWidth(34)
+        gamma_row.addWidget(self.wf_gamma_slider, 1)
+        gamma_row.addWidget(self.wf_gamma_lbl)
+        wfl.addLayout(gamma_row)
+
+        smooth_row = QHBoxLayout()
+        smooth_row.addWidget(QLabel("Smooth:"))
+        self.wf_smooth_slider = QSlider(Qt.Horizontal)
+        self.wf_smooth_slider.setRange(0, 85)  # 0% .. 85% asymmetric attack/decay
+        self.wf_smooth_slider.setValue(35)
+        self.wf_smooth_lbl = QLabel("35%")
+        self.wf_smooth_lbl.setFixedWidth(34)
+        smooth_row.addWidget(self.wf_smooth_slider, 1)
+        smooth_row.addWidget(self.wf_smooth_lbl)
+        wfl.addLayout(smooth_row)
+
         wf_btns = QHBoxLayout()
         self.wf_auto_btn = QPushButton("Auto Levels")
         self.zoom_reset_btn = QPushButton("Reset Zoom")
@@ -1054,9 +1092,12 @@ class MainWindow(QMainWindow):
         disp_row = QHBoxLayout()
         self.spec_chk = QCheckBox("Spectrum")
         self.spec_chk.setChecked(True)
-        self.bm_chk = QCheckBox("EiBi Bookmarks")
+        self.peak_chk = QCheckBox("Peak Hold")
+        self.peak_chk.setChecked(True)
+        self.bm_chk = QCheckBox("Bookmarks")
         self.bm_chk.setChecked(True)
         disp_row.addWidget(self.spec_chk)
+        disp_row.addWidget(self.peak_chk)
         disp_row.addWidget(self.bm_chk)
         wfl.addLayout(disp_row)
 
@@ -1180,21 +1221,27 @@ class MainWindow(QMainWindow):
         # Waterfall display controls
         self.wf_min_slider.valueChanged.connect(self._on_wf_levels_changed)
         self.wf_max_slider.valueChanged.connect(self._on_wf_levels_changed)
+        self.wf_gamma_slider.valueChanged.connect(self._on_wf_gamma_changed)
+        self.wf_smooth_slider.valueChanged.connect(self._on_wf_smooth_changed)
         self.wf_auto_btn.clicked.connect(self._on_wf_auto)
         self.zoom_reset_btn.clicked.connect(self.waterfall.reset_zoom)
         self.cmap_combo.currentTextChanged.connect(self.waterfall.set_colormap)
         self.spec_chk.toggled.connect(self.waterfall.set_show_spectrum)
+        self.peak_chk.toggled.connect(self.waterfall.set_show_peak_hold)
         self.bm_chk.toggled.connect(self.waterfall.set_show_bookmarks)
 
     def _apply_saved_settings(self) -> None:
-        cmap = self._cfg.get("colormap", "Default (OpenWebRX)")
+        cmap = self._cfg.get("colormap", "SDR# Classic")
         idx = self.cmap_combo.findText(cmap)
         if idx >= 0:
             self.cmap_combo.setCurrentIndex(idx)
         self.spec_chk.setChecked(self._cfg.get("show_spectrum", True))
+        self.peak_chk.setChecked(self._cfg.get("show_peak_hold", True))
         self.bm_chk.setChecked(self._cfg.get("show_bookmarks", True))
         self.wf_min_slider.setValue(int(self._cfg.get("wf_min", -88)))
         self.wf_max_slider.setValue(int(self._cfg.get("wf_max", -20)))
+        self.wf_gamma_slider.setValue(int(self._cfg.get("wf_gamma", 135)))
+        self.wf_smooth_slider.setValue(int(self._cfg.get("wf_smooth", 35)))
 
         dev_name = self._cfg.get("audio_device_name", "")
         if dev_name:
@@ -1410,6 +1457,19 @@ class MainWindow(QMainWindow):
 
         self._updating_modes = True
         try:
+            # Enable Binaural ISB button only if connected server supports raw I/Q streaming
+            has_iq = "iq" in self._server_modes
+            self.binaural_btn.setEnabled(has_iq)
+            if not has_iq:
+                self.binaural_btn.setToolTip("Binaural ISB requires an OpenWebRX+ server with 'iq' streaming support")
+            else:
+                self.binaural_btn.setToolTip(
+                    "True Stereo Binaural reception (SDR#-style) from server 48 kHz I/Q stream:\n"
+                    "• Routes Lower Sideband (LSB) to Left ear and Upper Sideband (USB) to Right ear\n"
+                    "• Auto-locks AM carriers (Stereo Synchronous AM) to beat selective fading (QSB)\n"
+                    "• On CW/SSB without a carrier, signals below center go Left and above center go Right"
+                )
+
             # 1. Digital Voice & Broadcast dropdown (only modes available on this server)
             prev_dv = self.dv_combo.currentData()
             self.dv_combo.clear()
@@ -1529,7 +1589,7 @@ class MainWindow(QMainWindow):
     # Tuning & Demodulation
     # ------------------------------------------------------------------
     def _format_pb_label(self, low_cut: int, high_cut: int) -> str:
-        if self._mod in ("am", "sam", "nfm"):
+        if self._mod in ("am", "sam", "nfm", "iq"):
             if abs(low_cut + high_cut) <= 50:
                 return f"Filter: ±{abs(high_cut) / 1000.0:.1f} kHz"
             return f"Filter: {low_cut / 1000.0:+.1f}/{high_cut / 1000.0:+.1f}k"
@@ -1548,6 +1608,11 @@ class MainWindow(QMainWindow):
             else:
                 btn.setChecked(mk == self._mod and not self._secondary_mod)
             btn.blockSignals(False)
+
+        is_binaural = (self._mod == "iq") and not self._secondary_mod
+        self.binaural_btn.blockSignals(True)
+        self.binaural_btn.setChecked(is_binaural)
+        self.binaural_btn.blockSignals(False)
 
         is_dv = self._mod not in CORE_ANALOG_MODES
         if hasattr(self, "dv_combo"):
@@ -1568,13 +1633,14 @@ class MainWindow(QMainWindow):
         self.pb_lbl.setText(self._format_pb_label(self._low_cut, self._high_cut))
         self.waterfall.set_demod(self._offset_freq, self._low_cut, self._high_cut)
         self.dsp.update_params(
+            binaural_iq=is_binaural,
             cw_mode_active=(
                 self._mod == "cw"
                 or is_dv
                 or self.cw_enable_chk.isChecked()
                 or bool(self._secondary_mod)
                 or self.digi_panel.is_any_enabled()
-            )
+            ),
         )
 
     def _push_demod_to_server(self) -> None:
@@ -1589,6 +1655,8 @@ class MainWindow(QMainWindow):
         )
 
     def _tune_to_frequency(self, freq_hz: int) -> None:
+        if self._mod == "iq":
+            self.dsp.reset_binaural()
         half = self._bandwidth // 2
         offset = int(freq_hz - self._center_freq)
         if abs(offset) <= half:
@@ -1642,7 +1710,14 @@ class MainWindow(QMainWindow):
         new_cf = max(0, int(self._center_freq + direction * (self._bandwidth // 4)))
         self.client.set_center_frequency(new_cf)
 
+    def _on_binaural_clicked(self, checked: bool) -> None:
+        if checked:
+            self._select_mode("iq")
+        else:
+            self._select_mode("sam")
+
     def _select_mode(self, mode_key: str) -> None:
+        prev_mod = self._mod
         if mode_key == "ft8":
             if self.cw_toggle_btn.isChecked():
                 self.cw_toggle_btn.setChecked(False)
@@ -1662,13 +1737,15 @@ class MainWindow(QMainWindow):
         if mode_key == "cw":
             self.cw_toggle_btn.setChecked(True)
             self.cw_enable_chk.setChecked(True)
-        elif mode_key in ("sam", "am", "nfm", "wfm"):
+        elif mode_key in ("sam", "am", "nfm", "wfm", "iq"):
             if self.cw_toggle_btn.isChecked():
                 self.cw_toggle_btn.setChecked(False)
             if self.cw_enable_chk.isChecked():
                 self.cw_enable_chk.setChecked(False)
             if self.digi_toggle_btn.isChecked():
                 self.digi_toggle_btn.setChecked(False)
+        if (prev_mod == "iq") != (mode_key == "iq"):
+            self.dsp.clear_buffer()
         self._update_tuning_ui()
         self._push_demod_to_server()
 
@@ -1724,8 +1801,8 @@ class MainWindow(QMainWindow):
             self.ft8_enable_chk.blockSignals(False)
             if self.ft8_toggle_btn.isChecked():
                 self.ft8_toggle_btn.setChecked(False)
-            # Prefer SAM when clicking AM shortwave bookmarks if already using SAM
-            if mod == "am" and self._mod == "sam":
+            # Prefer SAM or Binaural when clicking AM shortwave bookmarks if already active
+            if mod == "am" and self._mod in ("sam", "iq"):
                 pass
             else:
                 self._mod = mod
@@ -1799,6 +1876,15 @@ class MainWindow(QMainWindow):
         self.wf_min_lbl.setText(str(lo))
         self.wf_max_lbl.setText(str(hi))
         self.waterfall.set_levels(lo, hi)
+
+    def _on_wf_gamma_changed(self, val: int) -> None:
+        gamma = val / 100.0
+        self.wf_gamma_lbl.setText(f"{gamma:.2f}")
+        self.waterfall.set_gamma(gamma)
+
+    def _on_wf_smooth_changed(self, val: int) -> None:
+        self.wf_smooth_lbl.setText(f"{val}%")
+        self.waterfall.set_smoothing(val / 100.0)
 
     def _on_wf_auto(self) -> None:
         lo, hi = self.waterfall.auto_level()
