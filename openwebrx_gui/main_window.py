@@ -8,6 +8,7 @@ import math
 import os
 import re
 import sys
+import time
 import webbrowser
 from typing import Optional
 
@@ -429,6 +430,25 @@ class MainWindow(QMainWindow):
         self._updating_profiles = False
         self._server_modes: dict[str, dict] = {}
         self._updating_modes = False
+        self._allow_center_freq_changes = True
+
+        # SNR Auto-Scanner state (triggered by 5 rapid scrolls or Scan buttons)
+        self._scan_active = False
+        self._scan_dir = 0
+        self._scan_phase = "idle"  # 'idle' | 'sweeping' | 'waiting_fft'
+        self._scan_cursor_freq = 0
+        self._scan_hit_target: Optional[tuple[int, float]] = None
+        self._scan_hops = 0
+        self._scan_fft_frames = 0
+        self._scan_cf_confirmed = False
+        self._scan_wait_deadline = 0.0
+        self._scan_max_freq = 30_000_000
+        self._scan_ticks = 0
+        self._scan_speeds = (10, 15, 18)  # gear-shift steps/sec: 10 -> 15 -> 18
+        self._scan_speed_idx = 0
+        self._scan_timer = QTimer(self)
+        self._scan_timer.setInterval(100)  # 10 frequency steps per second (Gear 1)
+        self._scan_timer.timeout.connect(self._on_scan_tick)
         self._server_cpu = 0.0
         self._server_temp = 0.0
         self._server_clients = 0
@@ -510,6 +530,12 @@ class MainWindow(QMainWindow):
             "cw_auto_pitch": self.cw_auto_pitch_chk.isChecked(),
             "cw_pitch_hz": self.cw_pitch_slider.value(),
             "cw_squelch_db": self.cw_sq_slider.value(),
+            "scan_snr_db": self.scan_snr_slider.value(),
+            "sidebar_width": (
+                int(self.main_split.sizes()[1])
+                if hasattr(self, "main_split") and len(self.main_split.sizes()) >= 2 and self.main_split.sizes()[1] >= 350
+                else 390
+            ),
             "sections_expanded": {
                 "rx": self.rx_sec.is_expanded(),
                 "dsp": self.dsp_sec.is_expanded(),
@@ -585,7 +611,8 @@ class MainWindow(QMainWindow):
         root.addLayout(top_bar)
 
         # === Main Splitter: Left (Waterfall + CW Decoder + Log) | Right (Controls Dock) ===
-        main_split = QSplitter(Qt.Horizontal)
+        self.main_split = QSplitter(Qt.Horizontal)
+        main_split = self.main_split
 
         # Left side: Waterfall + Collapsible CW Decoder + Collapsible Log
         left_split = QSplitter(Qt.Vertical)
@@ -788,9 +815,10 @@ class MainWindow(QMainWindow):
         # Right side: Scrollable Control Panel
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
-        scroll.setMinimumWidth(390)
+        scroll.setMinimumWidth(365)
         scroll.setMaximumWidth(480)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self._sidebar_scroll = scroll
 
         panel = QWidget()
         pv = QVBoxLayout(panel)
@@ -838,6 +866,30 @@ class MainWindow(QMainWindow):
         s_row.addWidget(self.smeter_lbl)
         s_row.addWidget(self.smeter_bar, 1)
         rxl.addLayout(s_row)
+
+        # SNR Auto-Scanner controls (right under S-Meter; also triggered by 2 rapid scroll bursts)
+        scan_row = QHBoxLayout()
+        scan_row.setSpacing(4)
+        self.scan_dn_btn = QPushButton("◀ Scan")
+        self.scan_dn_btn.setCheckable(True)
+        self.scan_dn_btn.setFixedWidth(62)
+        self.scan_dn_btn.setToolTip("SNR Auto-Scan DOWN (10 steps/s; or 2 rapid scroll flicks DOWN; opposite scroll/Esc/click to stop)")
+        self.scan_up_btn = QPushButton("Scan ▶")
+        self.scan_up_btn.setCheckable(True)
+        self.scan_up_btn.setFixedWidth(62)
+        self.scan_up_btn.setToolTip("SNR Auto-Scan UP (10 steps/s; or 2 rapid scroll flicks UP; opposite scroll/Esc/click to stop)")
+        scan_row.addWidget(self.scan_dn_btn)
+        scan_row.addWidget(self.scan_up_btn)
+        scan_row.addWidget(QLabel("SNR:"))
+        self.scan_snr_slider = QSlider(Qt.Horizontal)
+        self.scan_snr_slider.setRange(6, 26)
+        self.scan_snr_slider.setValue(12)
+        self.scan_snr_slider.setToolTip("Minimum local SNR (dB above noise floor) required to stop scanner on a signal")
+        self.scan_snr_lbl = QLabel("12 dB")
+        self.scan_snr_lbl.setFixedWidth(38)
+        scan_row.addWidget(self.scan_snr_slider, 1)
+        scan_row.addWidget(self.scan_snr_lbl)
+        rxl.addLayout(scan_row)
 
         # Profile Selector
         prof_row = QHBoxLayout()
@@ -1187,8 +1239,10 @@ class MainWindow(QMainWindow):
         main_split.setStretchFactor(0, 1)
         main_split.setStretchFactor(1, 0)
         main_split.setCollapsible(1, False)
-        main_split.setSizes([960, 410])
+        sidebar_w = max(365, min(480, int(self._cfg.get("sidebar_width", 390))))
+        main_split.setSizes([max(600, self.width() - sidebar_w), sidebar_w])
         root.addWidget(main_split, 1)
+        QTimer.singleShot(0, self._apply_sidebar_width)
 
         # === Bottom Status Bar ===
         sb = QStatusBar()
@@ -1200,6 +1254,13 @@ class MainWindow(QMainWindow):
         for lbl in (self.st_cursor, self.st_audio, self.st_net, self.st_srv):
             lbl.setStyleSheet("padding: 0 10px; font-family: Consolas; font-size: 8.5pt; color: #cbd5e1;")
             sb.addPermanentWidget(lbl)
+
+    def _apply_sidebar_width(self) -> None:
+        if not hasattr(self, "main_split"):
+            return
+        sidebar_w = max(365, min(480, int(self._cfg.get("sidebar_width", 390))))
+        total_w = max(900, self.main_split.width())
+        self.main_split.setSizes([max(400, total_w - sidebar_w), sidebar_w])
 
     def _wire_signals(self) -> None:
         # Connection bar
@@ -1247,7 +1308,7 @@ class MainWindow(QMainWindow):
         self.client.cpu_received.connect(self._on_cpu)
         self.client.temp_received.connect(self._on_temp)
         self.client.clients_received.connect(self._on_clients)
-        self.client.fft_received.connect(self.waterfall.push_fft)
+        self.client.fft_received.connect(self._on_fft_received)
         self.client.log_message.connect(self._append_log)
         self.client.anti_ban_notice.connect(lambda m: self.statusBar().showMessage(m, 5000))
         self.client.net_kbps.connect(self._on_net_kbps)
@@ -1258,6 +1319,9 @@ class MainWindow(QMainWindow):
         self.waterfall.bookmark_clicked.connect(self._on_bookmark_clicked)
         self.waterfall.step_requested.connect(self._step_frequency)
         self.waterfall.sidestep_requested.connect(self._sidestep_center)
+        self.waterfall.scan_requested.connect(self._start_snr_scan)
+        self.waterfall.scan_speed_boost_requested.connect(self._boost_snr_scan_speed)
+        self.waterfall.scan_cancel_requested.connect(lambda: self._stop_snr_scan("Scan stopped"))
         self.waterfall.cursor_freq_changed.connect(
             lambda f: self.st_cursor.setText(f"Cursor: {f / 1e6:.4f} MHz")
         )
@@ -1268,6 +1332,9 @@ class MainWindow(QMainWindow):
         self.step_up_btn.clicked.connect(lambda: self._step_frequency(1))
         self.step_dn_btn.customContextMenuRequested.connect(lambda _: self._sidestep_center(-1))
         self.step_up_btn.customContextMenuRequested.connect(lambda _: self._sidestep_center(1))
+        self.scan_dn_btn.clicked.connect(lambda checked: self._on_scan_btn_clicked(-1, checked))
+        self.scan_up_btn.clicked.connect(lambda checked: self._on_scan_btn_clicked(1, checked))
+        self.scan_snr_slider.valueChanged.connect(lambda v: self.scan_snr_lbl.setText(f"{v} dB"))
 
         self.profile_combo.currentIndexChanged.connect(self._on_profile_selected)
         self.dv_combo.currentIndexChanged.connect(self._on_dv_mode_selected)
@@ -1352,6 +1419,7 @@ class MainWindow(QMainWindow):
         self.cw_auto_pitch_chk.setChecked(bool(self._cfg.get("cw_auto_pitch", True)))
         self.cw_pitch_slider.setValue(int(self._cfg.get("cw_pitch_hz", 780)))
         self.cw_sq_slider.setValue(int(self._cfg.get("cw_squelch_db", 45)))
+        self.scan_snr_slider.setValue(int(self._cfg.get("scan_snr_db", 12)))
 
     def _setup_shortcuts(self) -> None:
         QShortcut(QKeySequence(Qt.Key_Left), self, lambda: self._step_frequency(-1))
@@ -1360,6 +1428,7 @@ class MainWindow(QMainWindow):
         QShortcut(QKeySequence("Shift+Right"), self, lambda: self._sidestep_center(1))
         QShortcut(QKeySequence("M"), self, lambda: self.mute_btn.toggle())
         QShortcut(QKeySequence("A"), self, self._on_wf_auto)
+        QShortcut(QKeySequence(Qt.Key_Escape), self, lambda: self._stop_snr_scan("Scan stopped"))
 
     # ------------------------------------------------------------------
     # Connection & Server Handlers
@@ -1380,6 +1449,7 @@ class MainWindow(QMainWindow):
             self.rx_info_lbl.setText(f"Connected to {url}")
             self.rx_info_lbl.setStyleSheet("color: #4ade80; font-weight: 600;")
         else:
+            self._stop_snr_scan()
             self._dsp_started = False
             self.connect_btn.setText("Connect")
             self.rx_info_lbl.setText("Disconnected")
@@ -1421,13 +1491,21 @@ class MainWindow(QMainWindow):
                     profile_changed = True
                     self._sync_profile_combo()
 
+        if "allow_center_freq_changes" in cfg:
+            self._allow_center_freq_changes = bool(cfg["allow_center_freq_changes"])
+
         if "center_freq" in cfg:
-            self._center_freq = int(cfg["center_freq"])
+            new_cf = int(cfg["center_freq"])
+            if self._scan_active and self._scan_phase == "waiting_fft" and new_cf != self._center_freq:
+                self._scan_cf_confirmed = True
+                self._scan_fft_frames = 0
+            self._center_freq = new_cf
         if "samp_rate" in cfg:
             self._bandwidth = int(cfg["samp_rate"])
 
         self.waterfall.set_rf_params(self._center_freq, self._bandwidth)
         if profile_changed:
+            self._stop_snr_scan()
             self.waterfall.clear_waterfall()
             self.waterfall.reset_zoom()
 
@@ -1756,6 +1834,7 @@ class MainWindow(QMainWindow):
             self.client.set_dsp_params(offset_freq=0)
 
     def _on_freq_entered(self) -> None:
+        self._stop_snr_scan()
         raw = self.freq_edit.text().strip().replace(",", ".").lower()
         try:
             if raw.endswith("mhz"):
@@ -1779,20 +1858,252 @@ class MainWindow(QMainWindow):
         self._tune_to_frequency(max(0, freq))
 
     def _step_frequency(self, direction: int) -> None:
+        d = 1 if direction > 0 else -1
         tuned = self._center_freq + self._offset_freq
         step = max(1, self._tuning_step)
         # Preserve the 6.25 kHz PMR446 channel raster when stepping by 12.5 kHz (CH1..CH16)
         if step == 12500 and 446000000 <= tuned <= 446200000 and (tuned % 12500) == 6250:
-            nxt = tuned + direction * 12500
-        elif direction > 0:
+            nxt = tuned + d * 12500
+        elif d > 0:
             nxt = (math.floor(tuned / step) + 1) * step
         else:
             nxt = (math.ceil(tuned / step) - 1) * step
-        self._tune_to_frequency(max(0, int(nxt)))
+        nxt = max(0, int(nxt))
+
+        bw = max(10_000, self._bandwidth)
+        edge_lo = self._center_freq - int(bw * 0.46)
+        edge_hi = self._center_freq + int(bw * 0.46)
+
+        # Page-turn when fine tuning reaches the visible RF band edge so cursor never leaves screen
+        if (d > 0 and nxt > edge_hi) or (d < 0 and nxt < edge_lo):
+            if self._allow_center_freq_changes:
+                new_cf = int(round((self._center_freq + d * int(bw * 0.90)) / 1000.0) * 1000)
+                new_cf = max(100_000, new_cf)
+                half = bw // 2
+                new_off = max(-half, min(half, int(nxt - new_cf)))
+                if self._mod == "iq":
+                    self.dsp.reset_binaural()
+                self._center_freq = new_cf
+                self._offset_freq = new_off
+                self.waterfall.set_rf_params(self._center_freq, self._bandwidth)
+                self._update_tuning_ui()
+                self.waterfall.ensure_freq_visible(self._center_freq + self._offset_freq, scan_dir=d)
+                self.client.set_center_frequency(self._center_freq)
+                self.client.set_dsp_params(offset_freq=self._offset_freq)
+                return
+            half = bw // 2
+            nxt = max(self._center_freq - half, min(self._center_freq + half, nxt))
+
+        self._tune_to_frequency(nxt)
+        self.waterfall.ensure_freq_visible(nxt, scan_dir=d)
 
     def _sidestep_center(self, direction: int) -> None:
+        self._stop_snr_scan()
         new_cf = max(0, int(self._center_freq + direction * (self._bandwidth // 4)))
         self.client.set_center_frequency(new_cf)
+
+    # ------------------------------------------------------------------
+    # SNR Auto-Scanner (5 rapid scrolls or Scan buttons)
+    # ------------------------------------------------------------------
+    def _on_fft_received(self, fft_db) -> None:
+        self.waterfall.push_fft(fft_db)
+        if self._scan_active and self._scan_phase == "waiting_fft" and self._scan_cf_confirmed:
+            self._scan_fft_frames += 1
+
+    def _on_scan_btn_clicked(self, direction: int, checked: bool) -> None:
+        if checked:
+            self._start_snr_scan(direction)
+        else:
+            self._stop_snr_scan("Scan stopped")
+
+    def _sync_scan_buttons(self) -> None:
+        self.scan_dn_btn.blockSignals(True)
+        self.scan_up_btn.blockSignals(True)
+        self.scan_dn_btn.setChecked(self._scan_active and self._scan_dir < 0)
+        self.scan_up_btn.setChecked(self._scan_active and self._scan_dir > 0)
+        self.scan_dn_btn.blockSignals(False)
+        self.scan_up_btn.blockSignals(False)
+
+    def _start_snr_scan(self, direction: int) -> None:
+        if not self._connected or direction == 0:
+            self._sync_scan_buttons()
+            return
+        d = 1 if direction > 0 else -1
+        tuned = self._center_freq + self._offset_freq
+        self._scan_active = True
+        self._scan_dir = d
+        self._scan_phase = "sweeping"
+        self._scan_cursor_freq = tuned
+        self._scan_hops = 0
+        self._scan_ticks = 0
+        self._scan_fft_frames = 0
+        self._scan_cf_confirmed = False
+        self._scan_max_freq = 30_000_000 if tuned <= 30_000_000 else 1_750_000_000
+        self._scan_speed_idx = 0
+        sps = self._scan_speeds[0]
+        self._scan_timer.setInterval(max(40, int(round(1000.0 / sps))))
+
+        # Evaluate next signal above SNR threshold in the current FFT window
+        skip_hz = max(abs(self._low_cut), abs(self._high_cut), 5500)
+        snap_1k = self._mod in ("am", "sam", "iq")
+        self._scan_hit_target = self.waterfall.find_next_snr_signal(
+            from_freq=tuned,
+            direction=d,
+            snr_threshold_db=float(self.scan_snr_slider.value()),
+            skip_hz=skip_hz,
+            snap_1khz=snap_1k,
+        )
+        self._sync_scan_buttons()
+        self.waterfall.set_scan_state(True, d, self._scan_cursor_freq, speed_sps=sps)
+        arrow = "▲ UP" if d > 0 else "▼ DOWN"
+        self.statusBar().showMessage(
+            f"SNR Scan {arrow} ({sps} steps/s | SNR ≥ {self.scan_snr_slider.value()} dB) — opposite scroll / click / Esc to stop"
+        )
+        self._scan_timer.start()
+
+    def _boost_snr_scan_speed(self) -> None:
+        if not self._scan_active:
+            return
+        if self._scan_speed_idx + 1 >= len(self._scan_speeds):
+            return
+        self._scan_speed_idx += 1
+        sps = self._scan_speeds[self._scan_speed_idx]
+        self._scan_timer.setInterval(max(40, int(round(1000.0 / sps))))
+        self.waterfall.set_scan_state(True, self._scan_dir, self._scan_cursor_freq, speed_sps=sps)
+        arrow = "▲ UP" if self._scan_dir > 0 else "▼ DOWN"
+        self.statusBar().showMessage(
+            f"SNR Scan {arrow} BOOST → {sps} steps/s (SNR ≥ {self.scan_snr_slider.value()} dB)"
+        )
+
+    def _stop_snr_scan(self, status_msg: str = "") -> None:
+        was_active = self._scan_active
+        self._scan_active = False
+        self._scan_dir = 0
+        self._scan_phase = "idle"
+        self._scan_hit_target = None
+        self._scan_timer.stop()
+        self._sync_scan_buttons()
+        self.waterfall.set_scan_state(False)
+        if was_active:
+            self._update_tuning_ui()
+            if status_msg:
+                self.statusBar().showMessage(status_msg, 5000)
+
+    def _lock_scan_hit(self, hit_freq: int, peak_snr: float) -> None:
+        """Stop scanner and tune directly to hit_freq without shifting center_freq."""
+        self._stop_snr_scan()
+        self._tune_to_frequency(hit_freq)
+        self.waterfall.ensure_freq_visible(hit_freq)
+
+        msg = f"SNR Scan locked: {hit_freq / 1e6:.4f} MHz (SNR +{peak_snr:.1f} dB)"
+        self.statusBar().showMessage(msg, 6000)
+        self._append_log(msg, False)
+
+    def _on_scan_tick(self) -> None:
+        if not self._scan_active or not self._connected:
+            self._stop_snr_scan()
+            return
+
+        d = self._scan_dir
+        bw = max(10_000, self._bandwidth)
+        step_hz = max(100, int(self._tuning_step))
+        edge_lo = self._center_freq - int(bw * 0.46)
+        edge_hi = self._center_freq + int(bw * 0.46)
+
+        if self._scan_phase == "waiting_fft":
+            now = time.monotonic()
+            # Wait for confirmed center_freq + 4 fresh FFT frames (or timeout fallback)
+            if (self._scan_cf_confirmed and self._scan_fft_frames >= 4) or now >= self._scan_wait_deadline:
+                if d > 0:
+                    start_edge = int(math.ceil(edge_lo / step_hz) * step_hz)
+                else:
+                    start_edge = int(math.floor(edge_hi / step_hz) * step_hz)
+                self._scan_cursor_freq = start_edge
+                self._offset_freq = int(start_edge - self._center_freq)
+                self._scan_phase = "sweeping"
+                snap_1k = self._mod in ("am", "sam", "iq")
+                self._scan_hit_target = self.waterfall.find_next_snr_signal(
+                    from_freq=start_edge - d * 2500,
+                    direction=d,
+                    snr_threshold_db=float(self.scan_snr_slider.value()),
+                    skip_hz=2000,
+                    snap_1khz=snap_1k,
+                )
+                self.waterfall.set_demod(self._offset_freq, self._low_cut, self._high_cut)
+                self.client.set_dsp_params(offset_freq=self._offset_freq)
+                if not self.freq_edit.hasFocus():
+                    self.freq_edit.setText(f"{start_edge / 1e6:.6f}")
+                self.waterfall.ensure_freq_visible(start_edge, scan_dir=d)
+                self.waterfall.set_scan_state(True, d, self._scan_cursor_freq)
+            return
+
+        # Phase: sweeping smoothly at 10 frequency steps per second (readable by human eye!)
+        self._scan_ticks += 1
+        next_freq = self._scan_cursor_freq + d * step_hz
+
+        # Periodically refresh FFT peak search while sweeping (catches newly appearing SSB/CW transmissions)
+        if self._scan_hit_target is None and (self._scan_ticks % 5) == 0:
+            snap_1k = self._mod in ("am", "sam", "iq")
+            self._scan_hit_target = self.waterfall.find_next_snr_signal(
+                from_freq=self._scan_cursor_freq,
+                direction=d,
+                snr_threshold_db=float(self.scan_snr_slider.value()),
+                skip_hz=max(1500, step_hz),
+                snap_1khz=snap_1k,
+            )
+
+        if self._scan_hit_target is not None:
+            hit_freq, peak_snr = self._scan_hit_target
+            if (d > 0 and next_freq >= hit_freq) or (d < 0 and next_freq <= hit_freq):
+                self._lock_scan_hit(hit_freq, peak_snr)
+                return
+
+        # Reached edge of current page -> advance to next frequency page and resume from opposite side!
+        if (d > 0 and next_freq >= edge_hi) or (d < 0 and next_freq <= edge_lo):
+            if not self._allow_center_freq_changes:
+                self._stop_snr_scan("SNR Scan reached band edge (server disallows center frequency changes)")
+                return
+            if self._scan_hops >= 30:
+                self._stop_snr_scan("SNR Scan stopped after 30 empty pages")
+                return
+
+            # Advance by ~90% of bandwidth (small ~2% edge overlap so no station on the border is missed)
+            new_cf = int(round((self._center_freq + d * int(bw * 0.90)) / 1000.0) * 1000)
+            if new_cf < 100_000:
+                self._stop_snr_scan("SNR Scan reached lower frequency limit (100 kHz)")
+                return
+            if new_cf > self._scan_max_freq:
+                self._stop_snr_scan(f"SNR Scan reached upper frequency limit ({self._scan_max_freq / 1e6:.0f} MHz)")
+                return
+
+            self._scan_hops += 1
+            self._scan_phase = "waiting_fft"
+            self._scan_cf_confirmed = False
+            self._scan_fft_frames = 0
+            self._scan_hit_target = None
+            self._scan_wait_deadline = time.monotonic() + 2.2
+            # Position cursor & demod directly at the entry edge of the new page (left for UP, right for DOWN)
+            entry_off = -int(bw * 0.46) if d > 0 else int(bw * 0.46)
+            entry_freq = new_cf + entry_off
+            self._offset_freq = entry_off
+            self._scan_cursor_freq = entry_freq
+            self.client.set_center_frequency(new_cf)
+            self.client.set_dsp_params(offset_freq=entry_off)
+            arrow = "▲" if d > 0 else "▼"
+            self.statusBar().showMessage(
+                f"SNR Scan {arrow} next page: {new_cf / 1e6:.3f} MHz (SNR ≥ {self.scan_snr_slider.value()} dB)..."
+            )
+            self.waterfall.set_scan_state(True, d, entry_freq)
+            return
+
+        self._scan_cursor_freq = next_freq
+        self._offset_freq = int(next_freq - self._center_freq)
+        self.waterfall.set_demod(self._offset_freq, self._low_cut, self._high_cut)
+        self.client.set_dsp_params(offset_freq=self._offset_freq)
+        if not self.freq_edit.hasFocus():
+            self.freq_edit.setText(f"{next_freq / 1e6:.6f}")
+        self.waterfall.ensure_freq_visible(next_freq, scan_dir=d)
+        self.waterfall.set_scan_state(True, d, self._scan_cursor_freq)
 
     def _on_binaural_clicked(self, checked: bool) -> None:
         if checked:

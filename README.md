@@ -11,8 +11,9 @@ Works with your own local OpenWebRX+ instance (e.g. `http://192.168.1.100:8073`)
 ### Receiver & Waterfall
 - **60 FPS HiDPI waterfall & spectrum:** zero-rebuild 3-level peak-preserving `RGB32` mipmap ring buffer (instant zoom/pan with dynamic tall-window row scaling), 1024-step LUTs with 8 colormaps (`SDR# Classic`, `SDR# Dark HD`, `Default`, `Google Turbo`, `Viridis`, `Inferno`, `Deep Ocean`, `Grayscale`), `Contrast` (gamma) and asymmetric `Smooth` (attack/decay) controls, sub-pixel anti-aliased spectrum with vertical frequency grid and `Peak Hold`.
 - **Tuning & passband:** `SAM / AM / LSB / USB / CW / FT8 / FM / WFM`, **Binaural ISB (`L: LSB | R: USB`)**, dynamic **Digital Voice / Broadcast** selector (`DMR`, `D-STAR`, `YSF`, `NXDN`, `P25`, `M17`, `FreeDV`, `DRM`, `DAB` — shown only when supported by the connected server, with live `metadata` bar), draggable passband edges, bandwidth presets (`2.4k–6k`), direct frequency entry (`7.320` MHz or `4625` kHz), steps down to `10 Hz` including `3.125 / 6.25 / 12.5 kHz` (with PMR446 raster support), profile selector, S-meter, squelch, server telemetry, and a `Map` shortcut (`<server>/map`).
+- **SNR Auto-Scanner & page-turn tuning:** start scanning up/down via `◀ Scan` / `Scan ▶` or **2 rapid scroll bursts** (same direction boosts speed `10 → 15 → 18 steps/s`, opposite scroll / click / `Esc` stops). Sweeps live audio and passband across the spectrum, locks onto signals above the adjustable local `SNR` threshold (`6–26 dB`) without jarring waterfall resets, and turns frequency pages seamlessly at band or zoom edges during both scanning and fine tuning.
 - **EiBi & bandplan bookmarks:** clickable labels with station/distance tooltips (includes optional [`EiBi_Bookmarks_Updater/`](EiBi_Bookmarks_Updater/) server-side hourly updater script for OpenWebRX / OpenWebRX+).
-- **Desktop ergonomics:** collapsible right-sidebar sections (state saved in `config.json`) and Windows single-instance protection (re-opening brings the existing window to front).
+- **Desktop ergonomics:** compact resizable right sidebar with collapsible sections (width and fold state saved in `config.json`) and Windows single-instance protection (re-opening brings the existing window to front).
 - **Anti-Ban Guard:** throttles rapid profile switches and reconnects to avoid triggering OpenWebRX+ bot bans on public or local servers.
 
 ### Local PC Audio DSP (dedicated worker thread)
@@ -58,7 +59,8 @@ makensis installer\OpenWebRX-GUI.nsi
 
 ## Controls & Shortcuts
 
-- **Scroll wheel** on waterfall — step frequency up / down
+- **Scroll wheel** on waterfall — step frequency up / down (auto-turns pages at screen edges)
+- **2 rapid scroll bursts** — start SNR Auto-Scan in that direction (repeat in same direction to boost `10 → 15 → 18 steps/s`; scroll opposite direction, click, or press `Esc` to stop)
 - **Ctrl + Scroll** *(or **Shift + Scroll**)* — zoom in / out
 - **Left-drag** on waterfall — pan; **Left-click** — tune to frequency
 - `←` / `→` — tune down / up one step

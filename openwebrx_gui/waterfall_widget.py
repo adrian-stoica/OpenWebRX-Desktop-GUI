@@ -112,6 +112,9 @@ class WaterfallWidget(QWidget):
     step_requested = Signal(int)  # -1 or +1 (left-click < >)
     sidestep_requested = Signal(int)  # -1 or +1 (right-click < >)
     cursor_freq_changed = Signal(int)  # Hz under mouse
+    scan_requested = Signal(int)  # -1 or +1 (2 rapid 6+-click bursts in same direction)
+    scan_speed_boost_requested = Signal()  # 2 more rapid bursts in same direction while scanning
+    scan_cancel_requested = Signal()  # emitted on click / opposite scroll while scan is active
 
     BOOKMARK_H = 30
     SCALE_H = 34
@@ -195,6 +198,20 @@ class WaterfallWidget(QWidget):
         self._drag_moved: bool = False
         self._drag_start_view: tuple[float, float] = (0.0, 1.0)
         self._hover_freq: Optional[int] = None
+
+        # Rapid 2-burst scroll auto-scan trigger & visual scan sweep state
+        self._wheel_acc: int = 0
+        self._last_wheel_ts: float = 0.0
+        self._last_wheel_dir: int = 0
+        self._cur_burst_start: float = 0.0
+        self._cur_burst_count: int = 0
+        self._cur_burst_qualified: bool = False
+        self._scroll_bursts: list[float] = []
+        self._scan_active: bool = False
+        self._scan_dir: int = 0
+        self._scan_cursor_freq: Optional[int] = None
+        self._scan_speed_sps: int = 10
+        self._scan_boost_ready_ts: float = 0.0
 
         self._font_small = QFont("Segoe UI", 8)
         self._font_scale = QFont("Consolas", 8)
@@ -285,6 +302,177 @@ class WaterfallWidget(QWidget):
         self._view_start = 0.0
         self._view_end = 1.0
         self.update()
+
+    def center_view_on(self, freq_hz: int) -> None:
+        """Center the current zoom window horizontally on freq_hz (preserving zoom level)."""
+        v_span = max(1.0 / 32.0, min(1.0, self._view_end - self._view_start))
+        if v_span >= 0.999:
+            self._view_start = 0.0
+            self._view_end = 1.0
+        else:
+            f_min = self.center_freq - self.bandwidth * 0.5
+            frac = (float(freq_hz) - f_min) / max(1.0, float(self.bandwidth))
+            new_v0 = max(0.0, min(1.0 - v_span, frac - 0.5 * v_span))
+            self._view_start = new_v0
+            self._view_end = new_v0 + v_span
+        self.update()
+
+    def set_scan_state(
+        self,
+        active: bool,
+        direction: int = 0,
+        cursor_freq: Optional[int] = None,
+        speed_sps: Optional[int] = None,
+    ) -> None:
+        self._scan_active = bool(active)
+        self._scan_dir = int(direction) if active else 0
+        self._scan_cursor_freq = int(cursor_freq) if (active and cursor_freq is not None) else None
+        if speed_sps is not None:
+            self._scan_speed_sps = int(speed_sps)
+        if not active:
+            self._scroll_bursts.clear()
+            self._cur_burst_count = 0
+            self._cur_burst_qualified = False
+            self._scan_boost_ready_ts = 0.0
+            self._scan_speed_sps = 10
+        self.update()
+
+    def ensure_freq_visible(self, freq_hz: int, scan_dir: int = 0) -> None:
+        """Keep freq_hz inside the visible zoom window.
+
+        When scan_dir != 0 (active scanning while zoomed in), reaching the edge turns
+        to the next page so the cursor resumes smoothly from the opposite edge.
+        """
+        v_span = self._view_end - self._view_start
+        if v_span >= 0.999:
+            return
+        f_min = self.center_freq - self.bandwidth * 0.5
+        frac = (float(freq_hz) - f_min) / max(1.0, float(self.bandwidth))
+        if scan_dir > 0:
+            if frac > self._view_end - v_span * 0.04 or frac < self._view_start:
+                new_v0 = max(0.0, min(1.0 - v_span, frac - v_span * 0.05))
+                self._view_start = new_v0
+                self._view_end = new_v0 + v_span
+                self.update()
+            return
+        if scan_dir < 0:
+            if frac < self._view_start + v_span * 0.04 or frac > self._view_end:
+                new_v0 = max(0.0, min(1.0 - v_span, frac - v_span * 0.95))
+                self._view_start = new_v0
+                self._view_end = new_v0 + v_span
+                self.update()
+            return
+        pad = v_span * 0.08
+        if frac < self._view_start + pad or frac > self._view_end - pad:
+            new_v0 = max(0.0, min(1.0 - v_span, frac - 0.5 * v_span))
+            self._view_start = new_v0
+            self._view_end = new_v0 + v_span
+            self.update()
+
+    def find_next_snr_signal(
+        self,
+        from_freq: int,
+        direction: int,
+        snr_threshold_db: float = 12.0,
+        skip_hz: int = 5500,
+        snap_1khz: bool = False,
+    ) -> Optional[tuple[int, float]]:
+        """Scan current FFT in `direction` (+1 up / -1 down) for the next transmission
+        whose local SNR (above rolling local noise floor) >= snr_threshold_db.
+        Returns (refined_freq_hz, peak_snr_db) or None if nothing found in current window.
+        """
+        fft = self._spec_target if self._spec_target is not None else self._last_fft
+        if fft is None or fft.size < 64 or direction == 0:
+            return None
+
+        n = int(fft.size)
+        f_min = self.center_freq - self.bandwidth * 0.5
+        hz_per_bin = self.bandwidth / float(n)
+
+        # Rolling local noise floor (25th percentile over ~32 blocks -> immune to sloped HF noise floors)
+        n_blocks = max(8, min(32, n // 128))
+        b_edges = np.linspace(0, n, n_blocks + 1, dtype=np.int32)
+        b_centers = np.empty(n_blocks, dtype=np.float32)
+        b_floors = np.empty(n_blocks, dtype=np.float32)
+        for i in range(n_blocks):
+            b0, b1 = int(b_edges[i]), int(b_edges[i + 1])
+            b_centers[i] = 0.5 * (b0 + b1 - 1)
+            b_floors[i] = float(np.percentile(fft[b0:b1], 25))
+        local_floor = np.interp(np.arange(n, dtype=np.float32), b_centers, b_floors).astype(np.float32)
+        snr = fft - local_floor
+
+        # Skip outermost 4% edge roll-off
+        margin = max(8, int(n * 0.04))
+        lo_bin = margin
+        hi_bin = n - margin - 1
+
+        start_f = from_freq + direction * max(2000, int(skip_hz))
+        start_bin = int(round((start_f - f_min) / hz_per_bin))
+        if direction > 0:
+            if start_bin > hi_bin:
+                return None
+            scan_lo = max(lo_bin, start_bin)
+            scan_hi = hi_bin
+        else:
+            if start_bin < lo_bin:
+                return None
+            scan_lo = lo_bin
+            scan_hi = min(hi_bin, start_bin)
+        if scan_lo >= scan_hi:
+            return None
+
+        above = np.flatnonzero(snr[scan_lo : scan_hi + 1] >= snr_threshold_db)
+        if above.size == 0:
+            return None
+        above = above + scan_lo
+
+        # Group nearby above-threshold bins into signal clusters (bridge <=2-bin dips ~500 Hz)
+        gap_bins = max(2, int(round(500.0 / max(1.0, hz_per_bin))))
+        splits = np.flatnonzero(np.diff(above) > gap_bins) + 1
+        groups = np.split(above, splits)
+        if direction < 0:
+            groups = groups[::-1]
+
+        for grp in groups:
+            c0 = int(grp[0])
+            c1 = int(grp[-1])
+            seg_snr = snr[c0 : c1 + 1]
+            peak_off = int(np.argmax(seg_snr))
+            peak_bin = c0 + peak_off
+            peak_snr = float(seg_snr[peak_off])
+            width_bins = c1 - c0 + 1
+
+            # Reject random 1-bin noise blips while still catching strong sharp CW/carrier spikes
+            if width_bins < 2 and peak_snr < (snr_threshold_db + 3.0):
+                continue
+
+            # Sub-bin peak refinement: parabolic peak for sharp carriers, power centroid for flat-top SSB/FM
+            if (peak_snr - float(np.mean(seg_snr)) >= 3.5 or width_bins <= 5) and 0 < peak_bin < (n - 1):
+                y0 = float(fft[peak_bin - 1])
+                y1 = float(fft[peak_bin])
+                y2 = float(fft[peak_bin + 1])
+                denom = y0 - 2.0 * y1 + y2
+                delta_k = 0.5 * (y0 - y2) / denom if abs(denom) > 1e-6 else 0.0
+                delta_k = max(-0.5, min(0.5, delta_k))
+                k_exact = float(peak_bin) + delta_k
+            else:
+                ks = np.arange(c0, c1 + 1, dtype=np.float64)
+                w_lin = np.power(10.0, np.clip(seg_snr, 0.0, 60.0) / 10.0)
+                k_exact = float(np.sum(ks * w_lin) / max(1e-12, float(np.sum(w_lin))))
+
+            hit_freq = f_min + k_exact * hz_per_bin
+            if snap_1khz:
+                f_1k = round(hit_freq / 1000.0) * 1000.0
+                if abs(hit_freq - f_1k) <= 240.0:
+                    hit_freq = f_1k
+                else:
+                    hit_freq = round(hit_freq / 100.0) * 100.0
+            else:
+                hit_freq = round(hit_freq / 50.0) * 50.0
+
+            return int(hit_freq), peak_snr
+
+        return None
 
     def clear_waterfall(self) -> None:
         for db_arr, u32_arr in zip(self._mip_db, self._mip_u32):
@@ -800,6 +988,22 @@ class WaterfallWidget(QWidget):
                 p.setPen(QPen(QColor(255, 255, 255, 55), 1, Qt.DashLine))
                 p.drawLine(hx, y_scale, hx, h)
 
+        # Live SNR Auto-Scan visual sweep line + simple direction label
+        if self._scan_active:
+            if self._scan_cursor_freq is not None:
+                sx = int(self.freq_to_x(self._scan_cursor_freq))
+                if 0 <= sx <= w:
+                    p.setPen(QPen(QColor(56, 189, 248, 220), 2))
+                    p.drawLine(sx, y_scale, sx, h)
+            badge = "SCANNING UP ▶" if self._scan_dir > 0 else "◀ SCANNING DOWN"
+            b_rect = QRect(w // 2 - 74, y_wf + 8, 148, 22)
+            p.fillRect(b_rect, QColor(14, 24, 42, 215))
+            p.setPen(QPen(QColor(56, 189, 248), 1))
+            p.drawRect(b_rect)
+            p.setFont(self._font_small)
+            p.setPen(QColor(186, 230, 253))
+            p.drawText(b_rect, Qt.AlignCenter, badge)
+
         p.end()
 
     def _paint_spectrum(
@@ -1179,6 +1383,8 @@ class WaterfallWidget(QWidget):
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
         if self._drag_mode == "pan_or_click" and not self._drag_moved and event.button() == Qt.LeftButton:
+            if self._scan_active:
+                self.scan_cancel_requested.emit()
             freq = int(round(self.x_to_freq(event.position().x())))
             self.frequency_selected.emit(freq)
         self._drag_mode = None
@@ -1214,5 +1420,79 @@ class WaterfallWidget(QWidget):
             self.update()
             return
 
+        # Accumulate high-res wheel deltas into standard 120-unit notches
+        if (delta > 0 and self._wheel_acc < 0) or (delta < 0 and self._wheel_acc > 0):
+            self._wheel_acc = 0
+        self._wheel_acc += delta
+        if abs(self._wheel_acc) < 120:
+            return
+        notches = int(self._wheel_acc / 120)
+        self._wheel_acc -= notches * 120
+        direction = 1 if notches > 0 else -1
+
+        now = time.monotonic()
+
+        # While SNR scan is running:
+        # - Opposite-direction scroll cancels scan immediately.
+        # - Same-direction scroll NEVER cancels scan; after a 450 ms gear-shift cooldown,
+        #   2 more qualified fast bursts (>= 6 notches @ <= 17 ms/notch) boost scan speed (10 -> 15 -> 18/s).
+        if self._scan_active:
+            if direction != self._scan_dir:
+                self._scroll_bursts.clear()
+                self._cur_burst_count = 0
+                self._cur_burst_qualified = False
+                self.scan_cancel_requested.emit()
+                return
+
+            if now < self._scan_boost_ready_ts:
+                self._last_wheel_ts = now
+                self._last_wheel_dir = direction
+                return
+
+            if self._record_fast_burst(now, direction, abs(notches)):
+                self._scan_boost_ready_ts = now + 0.45
+                self.scan_speed_boost_requested.emit()
+            return
+
+        # Not scanning: 2 qualified fast bursts (>= 6 notches @ <= 17 ms/notch, <= 0.50 s apart)
+        # immediately start SNR Auto-Scan; short (1-5 notch) or slow strokes stay pure fine tuning.
+        if self._record_fast_burst(now, direction, abs(notches)):
+            self._scan_boost_ready_ts = now + 0.45
+            self.scan_requested.emit(direction)
+            return
+
         # Normal Scroll -> Tune up/down by current tuning step
-        self.step_requested.emit(1 if delta > 0 else -1)
+        self.step_requested.emit(direction)
+
+    def _record_fast_burst(self, now: float, direction: int, notch_count: int) -> bool:
+        """Track fast wheel bursts; return True when 2 qualified fast bursts occur within 0.50 s."""
+        if direction != self._last_wheel_dir or self._last_wheel_ts <= 0.0:
+            self._scroll_bursts.clear()
+            self._cur_burst_start = now
+            self._cur_burst_count = notch_count
+            self._cur_burst_qualified = False
+        elif (now - self._last_wheel_ts) >= 0.14:
+            self._cur_burst_start = now
+            self._cur_burst_count = notch_count
+            self._cur_burst_qualified = False
+        else:
+            self._cur_burst_count += notch_count
+
+        self._last_wheel_ts = now
+        self._last_wheel_dir = direction
+
+        if not self._cur_burst_qualified and self._cur_burst_count >= 6:
+            avg_dt = (now - self._cur_burst_start) / max(1, self._cur_burst_count - 1)
+            if avg_dt <= 0.017:
+                self._cur_burst_qualified = True
+                if self._scroll_bursts and (self._cur_burst_start - self._scroll_bursts[-1]) <= 0.50:
+                    self._scroll_bursts.append(self._cur_burst_start)
+                else:
+                    self._scroll_bursts = [self._cur_burst_start]
+
+                if len(self._scroll_bursts) >= 2:
+                    self._scroll_bursts.clear()
+                    self._cur_burst_count = 0
+                    self._cur_burst_qualified = False
+                    return True
+        return False
