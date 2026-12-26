@@ -340,8 +340,9 @@ class WaterfallWidget(QWidget):
     def ensure_freq_visible(self, freq_hz: int, scan_dir: int = 0) -> None:
         """Keep freq_hz inside the visible zoom window.
 
-        When scan_dir != 0 (active scanning while zoomed in), reaching the edge turns
-        to the next page so the cursor resumes smoothly from the opposite edge.
+        When scan_dir != 0 (scanning or fine tuning while zoomed in), reaching the very
+        edge (< 0.8% from border) turns to the next page with a 10% safety overlap so
+        edge signals remain reachable and never ping-pong across pages.
         """
         v_span = self._view_end - self._view_start
         if v_span >= 0.999:
@@ -349,20 +350,20 @@ class WaterfallWidget(QWidget):
         f_min = self.center_freq - self.bandwidth * 0.5
         frac = (float(freq_hz) - f_min) / max(1.0, float(self.bandwidth))
         if scan_dir > 0:
-            if frac > self._view_end - v_span * 0.04 or frac < self._view_start:
-                new_v0 = max(0.0, min(1.0 - v_span, frac - v_span * 0.05))
+            if frac > self._view_end - v_span * 0.008 or frac < self._view_start:
+                new_v0 = max(0.0, min(1.0 - v_span, frac - v_span * 0.10))
                 self._view_start = new_v0
                 self._view_end = new_v0 + v_span
                 self.update()
             return
         if scan_dir < 0:
-            if frac < self._view_start + v_span * 0.04 or frac > self._view_end:
-                new_v0 = max(0.0, min(1.0 - v_span, frac - v_span * 0.95))
+            if frac < self._view_start + v_span * 0.008 or frac > self._view_end:
+                new_v0 = max(0.0, min(1.0 - v_span, frac - v_span * 0.90))
                 self._view_start = new_v0
                 self._view_end = new_v0 + v_span
                 self.update()
             return
-        pad = v_span * 0.08
+        pad = v_span * 0.01
         if frac < self._view_start + pad or frac > self._view_end - pad:
             new_v0 = max(0.0, min(1.0 - v_span, frac - 0.5 * v_span))
             self._view_start = new_v0
@@ -401,8 +402,8 @@ class WaterfallWidget(QWidget):
         local_floor = np.interp(np.arange(n, dtype=np.float32), b_centers, b_floors).astype(np.float32)
         snr = fft - local_floor
 
-        # Skip outermost 4% edge roll-off
-        margin = max(8, int(n * 0.04))
+        # Skip only outermost 1% edge roll-off so edge signals remain scannable
+        margin = max(4, int(n * 0.01))
         lo_bin = margin
         hi_bin = n - margin - 1
 

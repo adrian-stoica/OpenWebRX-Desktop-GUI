@@ -1871,13 +1871,15 @@ class MainWindow(QMainWindow):
         nxt = max(0, int(nxt))
 
         bw = max(10_000, self._bandwidth)
-        edge_lo = self._center_freq - int(bw * 0.46)
-        edge_hi = self._center_freq + int(bw * 0.46)
+        edge_lo = self._center_freq - int(bw * 0.492)
+        edge_hi = self._center_freq + int(bw * 0.492)
 
-        # Page-turn when fine tuning reaches the visible RF band edge so cursor never leaves screen
+        # Page-turn only when fine tuning actually crosses the very RF band edge (~0.8% margin).
+        # Shift by 85% of bandwidth (15% overlap) so edge signals land comfortably inside the
+        # new page with room to fine-tune both ways without ping-ponging.
         if (d > 0 and nxt > edge_hi) or (d < 0 and nxt < edge_lo):
             if self._allow_center_freq_changes:
-                new_cf = int(round((self._center_freq + d * int(bw * 0.90)) / 1000.0) * 1000)
+                new_cf = int(round((self._center_freq + d * int(bw * 0.85)) / 1000.0) * 1000)
                 new_cf = max(100_000, new_cf)
                 half = bw // 2
                 new_off = max(-half, min(half, int(nxt - new_cf)))
@@ -2007,17 +2009,19 @@ class MainWindow(QMainWindow):
         d = self._scan_dir
         bw = max(10_000, self._bandwidth)
         step_hz = max(100, int(self._tuning_step))
-        edge_lo = self._center_freq - int(bw * 0.46)
-        edge_hi = self._center_freq + int(bw * 0.46)
+        edge_lo = self._center_freq - int(bw * 0.49)
+        edge_hi = self._center_freq + int(bw * 0.49)
+        entry_lo = self._center_freq - int(bw * 0.48)
+        entry_hi = self._center_freq + int(bw * 0.48)
 
         if self._scan_phase == "waiting_fft":
             now = time.monotonic()
             # Wait for confirmed center_freq + 4 fresh FFT frames (or timeout fallback)
             if (self._scan_cf_confirmed and self._scan_fft_frames >= 4) or now >= self._scan_wait_deadline:
                 if d > 0:
-                    start_edge = int(math.ceil(edge_lo / step_hz) * step_hz)
+                    start_edge = int(math.ceil(entry_lo / step_hz) * step_hz)
                 else:
-                    start_edge = int(math.floor(edge_hi / step_hz) * step_hz)
+                    start_edge = int(math.floor(entry_hi / step_hz) * step_hz)
                 self._scan_cursor_freq = start_edge
                 self._offset_freq = int(start_edge - self._center_freq)
                 self._scan_phase = "sweeping"
@@ -2083,7 +2087,7 @@ class MainWindow(QMainWindow):
             self._scan_hit_target = None
             self._scan_wait_deadline = time.monotonic() + 2.2
             # Position cursor & demod directly at the entry edge of the new page (left for UP, right for DOWN)
-            entry_off = -int(bw * 0.46) if d > 0 else int(bw * 0.46)
+            entry_off = -int(bw * 0.48) if d > 0 else int(bw * 0.48)
             entry_freq = new_cf + entry_off
             self._offset_freq = entry_off
             self._scan_cursor_freq = entry_freq
