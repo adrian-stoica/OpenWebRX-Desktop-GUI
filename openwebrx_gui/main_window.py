@@ -58,7 +58,7 @@ MODE_DEFAULTS: dict[str, tuple[int, int]] = {
     "iq": (-4500, 4500),  # True Binaural ISB (L: LSB, R: USB) via 48 kHz complex I/Q
 }
 
-TUNING_STEPS = [10, 50, 100, 500, 1000, 2500, 3125, 5000, 6250, 9000, 10000, 12500, 25000]
+TUNING_STEPS = [10, 50, 100, 500, 1000, 2500, 3125, 5000, 6250, 9000, 10000, 12500, 25000, 100000]
 
 WSJT_MODES: dict[str, tuple[int, int, float]] = {
     # mode_key: (low_cut, high_cut, cycle_seconds)
@@ -426,6 +426,7 @@ class MainWindow(QMainWindow):
         self._pending_digi_tune: Optional[tuple[int, str, int, int]] = None
         self._squelch = -150
         self._tuning_step = 1000
+        self._current_sdr_id = ""
         self._current_profile_id = ""
         self._updating_profiles = False
         self._server_modes: dict[str, dict] = {}
@@ -449,6 +450,12 @@ class MainWindow(QMainWindow):
         self._scan_timer = QTimer(self)
         self._scan_timer.setInterval(100)  # 10 frequency steps per second (Gear 1)
         self._scan_timer.timeout.connect(self._on_scan_tick)
+        self._rds_data: dict = {}
+        self._rds_last_freq: int = 0
+        self._rds_clear_timer = QTimer(self)
+        self._rds_clear_timer.setSingleShot(True)
+        self._rds_clear_timer.setInterval(12000)
+        self._rds_clear_timer.timeout.connect(self._clear_rds)
         self._server_cpu = 0.0
         self._server_temp = 0.0
         self._server_clients = 0
@@ -963,11 +970,13 @@ class MainWindow(QMainWindow):
         self.pb_lbl.setStyleSheet("color: #cbd5e1; font-family: Consolas; font-size: 8pt;")
         pb_row.addWidget(self.pb_lbl)
         pb_row.addStretch()
+        self.pb_preset_btns: list[QPushButton] = []
         for lbl, bw_hz in (("2.4k", 2400), ("3.2k", 3200), ("4.5k", 4500), ("5.5k", 5500), ("6k", 6000)):
             b = QPushButton(lbl)
             b.setFixedWidth(36)
             b.setStyleSheet("padding: 2px 3px; font-size: 8pt;")
             b.clicked.connect(lambda _=False, bw=bw_hz: self._apply_bw_preset(bw))
+            self.pb_preset_btns.append(b)
             pb_row.addWidget(b)
         rxl.addLayout(pb_row)
 
@@ -1434,10 +1443,14 @@ class MainWindow(QMainWindow):
     # Connection & Server Handlers
     # ------------------------------------------------------------------
     def _on_connect_clicked(self) -> None:
+        self.url_edit.clearFocus()
+        self.key_edit.clearFocus()
         if self._connected:
             self.client.disconnect_from()
         else:
             self._dsp_started = False
+            self._current_sdr_id = ""
+            self._current_profile_id = ""
             self.dsp.clear_buffer()
             self.waterfall.clear_waterfall()
             self.client.connect_to(self.url_edit.text(), self.key_edit.text())
@@ -1450,7 +1463,10 @@ class MainWindow(QMainWindow):
             self.rx_info_lbl.setStyleSheet("color: #4ade80; font-weight: 600;")
         else:
             self._stop_snr_scan()
+            self._clear_rds()
             self._dsp_started = False
+            self._current_sdr_id = ""
+            self._current_profile_id = ""
             self.connect_btn.setText("Connect")
             self.rx_info_lbl.setText("Disconnected")
             self.rx_info_lbl.setStyleSheet("color: #f87171; font-weight: 600;")
@@ -1481,26 +1497,36 @@ class MainWindow(QMainWindow):
 
     def _on_config_received(self, cfg: dict) -> None:
         profile_changed = False
+        sdr_changed = False
         if "sdr_id" in cfg or "profile_id" in cfg:
-            sdr_id = cfg.get("sdr_id", "")
-            prof_id = cfg.get("profile_id", "")
+            sdr_id = str(cfg.get("sdr_id") or "")
+            prof_id = str(cfg.get("profile_id") or "")
             if sdr_id and prof_id:
                 new_pid = f"{sdr_id}|{prof_id}"
+                if sdr_id != self._current_sdr_id:
+                    self._current_sdr_id = sdr_id
+                    sdr_changed = True
                 if new_pid != self._current_profile_id:
                     self._current_profile_id = new_pid
                     profile_changed = True
                     self._sync_profile_combo()
 
-        if "allow_center_freq_changes" in cfg:
+        # Ignore intermediate teardown config packets sent by OpenWebRX+ while switching SDRs
+        if "profile_id" in cfg and cfg.get("profile_id") is None:
+            return
+        if "center_freq" in cfg and cfg.get("center_freq") is None and cfg.get("samp_rate") is None:
+            return
+
+        if "allow_center_freq_changes" in cfg and cfg["allow_center_freq_changes"] is not None:
             self._allow_center_freq_changes = bool(cfg["allow_center_freq_changes"])
 
-        if "center_freq" in cfg:
+        if cfg.get("center_freq") is not None:
             new_cf = int(cfg["center_freq"])
             if self._scan_active and self._scan_phase == "waiting_fft" and new_cf != self._center_freq:
                 self._scan_cf_confirmed = True
                 self._scan_fft_frames = 0
             self._center_freq = new_cf
-        if "samp_rate" in cfg:
+        if cfg.get("samp_rate") is not None:
             self._bandwidth = int(cfg["samp_rate"])
 
         self.waterfall.set_rf_params(self._center_freq, self._bandwidth)
@@ -1511,11 +1537,11 @@ class MainWindow(QMainWindow):
 
         if "waterfall_levels" in cfg and isinstance(cfg["waterfall_levels"], dict):
             wl = cfg["waterfall_levels"]
-            if "min" in wl and "max" in wl and not self._dsp_started:
+            if wl.get("min") is not None and wl.get("max") is not None and not self._dsp_started:
                 self.wf_min_slider.setValue(int(wl["min"]))
                 self.wf_max_slider.setValue(int(wl["max"]))
 
-        if "tuning_step" in cfg:
+        if cfg.get("tuning_step") is not None:
             st = int(cfg["tuning_step"])
             self._tuning_step = st
             idx = self.step_combo.findData(st)
@@ -1528,7 +1554,7 @@ class MainWindow(QMainWindow):
             if lat is not None and lon is not None:
                 self._rx_gps = (float(lat), float(lon))
 
-        if "start_mod" in cfg and (profile_changed or not self._dsp_started):
+        if cfg.get("start_mod") is not None and (profile_changed or not self._dsp_started):
             m = str(cfg["start_mod"]).lower()
             if m in MODE_DEFAULTS and self._pending_ft8_freq is None and self._pending_digi_tune is None:
                 self._mod = m
@@ -1553,7 +1579,7 @@ class MainWindow(QMainWindow):
             self._apply_digi_tune(target_f, d_mod, d_lo, d_hi)
             return
 
-        if "start_offset_freq" in cfg and (profile_changed or not self._dsp_started):
+        if cfg.get("start_offset_freq") is not None and (profile_changed or not self._dsp_started):
             self._offset_freq = int(cfg["start_offset_freq"])
         else:
             # Clamp offset inside new bandwidth
@@ -1563,7 +1589,8 @@ class MainWindow(QMainWindow):
         self._update_tuning_ui()
         self._push_demod_to_server()
 
-        if not self._dsp_started:
+        # Always (re)start server DSP on initial connect or after switching SDR / profile
+        if not self._dsp_started or sdr_changed or profile_changed:
             self._dsp_started = True
             self.client.start_dsp()
 
@@ -1707,10 +1734,84 @@ class MainWindow(QMainWindow):
         self._update_tuning_ui()
         self._push_demod_to_server()
 
+    def _clear_rds(self) -> None:
+        self._rds_clear_timer.stop()
+        self._rds_data.clear()
+        self._rds_last_freq = 0
+        self.waterfall.set_rds_info("", "", "")
+
+    def _handle_rds_metadata(self, meta: dict) -> None:
+        """Accumulate OpenWebRX+ redsea RDS metadata and display it in the waterfall top ribbon."""
+        if "pi" in meta and meta.get("pi") != self._rds_data.get("pi"):
+            self._rds_data.clear()
+        self._rds_data.update(meta)
+        self._rds_last_freq = self._center_freq + self._offset_freq
+        self._rds_clear_timer.start(12000)
+
+        d = self._rds_data
+        rt_plus = d.get("radiotext_plus") if isinstance(d.get("radiotext_plus"), dict) else None
+        tags: dict[str, str] = {}
+        if rt_plus and isinstance(rt_plus.get("tags"), list):
+            for t in rt_plus["tags"]:
+                if isinstance(t, dict) and t.get("content-type") and t.get("data"):
+                    tags[str(t["content-type"])] = str(t["data"]).strip()
+
+        station = (
+            tags.get("stationname.long")
+            or str(d.get("ps") or "").strip()
+            or str(d.get("partial_ps") or "").strip()
+            or tags.get("stationname.short")
+            or str(d.get("callsign") or d.get("callsign_uncertain") or "").strip()
+        )
+
+        # Prefer structured RT+ artist/title or programme info, fall back cleanly to RadioText
+        rt_parts: list[str] = []
+        if "item.artist" in tags and "item.title" in tags:
+            rt_parts.append(f"{tags['item.artist']} - {tags['item.title']}")
+        else:
+            for k, v in tags.items():
+                if k.startswith("item.") and v:
+                    rt_parts.append(v)
+        if tags.get("programme.now"):
+            rt_parts.append(tags["programme.now"])
+        if tags.get("info.news"):
+            rt_parts.append(tags["info.news"])
+        raw_rt = str(d.get("radiotext") or d.get("partial_radiotext") or "").strip()
+        if raw_rt and raw_rt not in rt_parts:
+            if not rt_parts:
+                rt_parts.append(raw_rt)
+        radiotext = "  |  ".join(p for p in rt_parts if p)
+
+        extra_parts: list[str] = []
+        pty = str(d.get("prog_type") or "").strip()
+        if pty and pty.lower() not in ("none", "no pty", "undefined"):
+            extra_parts.append(pty)
+        if d.get("ta"):
+            extra_parts.append("TA")
+        elif d.get("tp"):
+            extra_parts.append("TP")
+        pi = str(d.get("pi") or "").strip()
+        if pi:
+            pi_clean = pi[2:] if pi.lower().startswith("0x") else pi
+            extra_parts.append(f"PI:{pi_clean.upper()}")
+        clk = str(d.get("clock_time") or "").strip()
+        if len(clk) >= 16 and "T" in clk:
+            extra_parts.append(clk[11:16])
+
+        self.waterfall.set_rds_info(station, radiotext, "  •  ".join(extra_parts))
+
     def _on_metadata_received(self, meta: dict) -> None:
-        """Render live Digital Voice / DRM / DAB metadata from OpenWebRX+."""
+        """Render live RDS (WFM top ribbon) or Digital Voice / DRM / DAB metadata from OpenWebRX+."""
         if not meta:
             return
+        mode_str = str(meta.get("mode", "")).upper()
+        if mode_str == "RDS" or (
+            self._mod in ("wfm", "bcfm")
+            and any(k in meta for k in ("ps", "partial_ps", "pi", "radiotext", "radiotext_plus", "prog_type"))
+        ):
+            self._handle_rds_metadata(meta)
+            return
+
         proto = str(meta.get("protocol", self._mod)).upper()
         parts: list[str] = [proto]
 
@@ -1751,6 +1852,8 @@ class MainWindow(QMainWindow):
     # Tuning & Demodulation
     # ------------------------------------------------------------------
     def _format_pb_label(self, low_cut: int, high_cut: int) -> str:
+        if self._mod in ("wfm", "bcfm"):
+            return "BW: WFM"
         if self._mod in ("am", "sam", "nfm", "iq"):
             if abs(low_cut + high_cut) <= 50:
                 return f"Filter: ±{abs(high_cut) / 1000.0:.1f} kHz"
@@ -1792,7 +1895,14 @@ class MainWindow(QMainWindow):
             if is_dv and not self.meta_lbl.text():
                 self.meta_lbl.setText(f"{self._mod.upper()}: waiting for signal...")
 
+        is_wfm = self._mod in ("wfm", "bcfm")
+        for btn in self.pb_preset_btns:
+            btn.setVisible(not is_wfm)
         self.pb_lbl.setText(self._format_pb_label(self._low_cut, self._high_cut))
+        self.waterfall.set_passband_locked(is_wfm)
+        self.waterfall.set_rds_mode(is_wfm)
+        if not is_wfm and self._rds_data:
+            self._clear_rds()
         self.waterfall.set_demod(self._offset_freq, self._low_cut, self._high_cut)
         self.dsp.update_params(
             binaural_iq=is_binaural,
@@ -1817,6 +1927,8 @@ class MainWindow(QMainWindow):
         )
 
     def _tune_to_frequency(self, freq_hz: int) -> None:
+        if self._rds_data and abs(int(freq_hz) - self._rds_last_freq) >= 35_000:
+            self._clear_rds()
         if self._mod == "iq":
             self.dsp.reset_binaural()
         half = self._bandwidth // 2

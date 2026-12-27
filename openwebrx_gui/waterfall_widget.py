@@ -124,6 +124,7 @@ class WaterfallWidget(QWidget):
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.ClickFocus)
         self.setMinimumHeight(340)
 
         # RF state
@@ -132,6 +133,7 @@ class WaterfallWidget(QWidget):
         self.offset_freq: int = 0
         self.low_cut: int = -4000
         self.high_cut: int = 4000
+        self.passband_locked: bool = False
 
         # Waterfall display state
         self.wf_min_db: float = -88.0
@@ -187,10 +189,14 @@ class WaterfallWidget(QWidget):
         self._anim_timer.setInterval(16)  # ~60 FPS
         self._anim_timer.timeout.connect(self._on_anim_tick)
 
-        # Bookmarks & bands
+        # Bookmarks & bands + WFM RDS ribbon state
         self._server_bookmarks: list[dict] = []
         self._dial_bookmarks: list[dict] = []
         self._bookmark_rects: list[tuple[QRect, dict]] = []
+        self._rds_mode: bool = False
+        self._rds_station: str = ""
+        self._rds_text: str = ""
+        self._rds_meta: str = ""
 
         # Mouse interaction state
         self._drag_mode: Optional[str] = None  # 'pan_or_click' | 'low_cut' | 'high_cut' | 'pan'
@@ -216,6 +222,9 @@ class WaterfallWidget(QWidget):
 
         self._font_small = QFont("Segoe UI", 8)
         self._font_scale = QFont("Consolas", 8)
+        self._font_rds_station = QFont("Segoe UI", 10, QFont.Bold)
+        self._font_rds_text = QFont("Segoe UI", 9)
+        self._font_rds_meta = QFont("Consolas", 8)
 
     # ------------------------------------------------------------------
     # Public setters
@@ -235,6 +244,14 @@ class WaterfallWidget(QWidget):
         self.offset_freq = int(offset_freq)
         self.low_cut = int(low_cut)
         self.high_cut = int(high_cut)
+        self.update()
+
+    def set_passband_locked(self, locked: bool) -> None:
+        self.passband_locked = bool(locked)
+        if self.passband_locked:
+            self._hover_passband_bar = False
+            if self._drag_mode in ("low_cut", "high_cut"):
+                self._drag_mode = None
         self.update()
 
     def set_levels(self, min_db: float, max_db: float) -> None:
@@ -297,6 +314,22 @@ class WaterfallWidget(QWidget):
 
     def set_show_bookmarks(self, show: bool) -> None:
         self.show_bookmarks = bool(show)
+        self.update()
+
+    def set_rds_mode(self, enabled: bool) -> None:
+        en = bool(enabled)
+        if en != self._rds_mode:
+            self._rds_mode = en
+            if not en:
+                self._rds_station = ""
+                self._rds_text = ""
+                self._rds_meta = ""
+            self.update()
+
+    def set_rds_info(self, station: str = "", radiotext: str = "", meta: str = "") -> None:
+        self._rds_station = str(station or "").strip()
+        self._rds_text = str(radiotext or "").strip()
+        self._rds_meta = str(meta or "").strip()
         self.update()
 
     def reset_zoom(self) -> None:
@@ -893,7 +926,7 @@ class WaterfallWidget(QWidget):
 
     def _layout_y(self) -> tuple[int, int, int, int]:
         y_bm = 0
-        y_scale = self.BOOKMARK_H if self.show_bookmarks else 0
+        y_scale = self.BOOKMARK_H if (self.show_bookmarks or self._rds_mode) else 0
         y_spec = y_scale + self.SCALE_H
         y_wf = y_spec + (self.SPECTRUM_H if self.show_spectrum else 0)
         return y_bm, y_scale, y_spec, y_wf
@@ -981,8 +1014,10 @@ class WaterfallWidget(QWidget):
         # 3. Frequency Scale + Passband Caret + < > Buttons
         self._paint_scale(p, w, y_scale, self.SCALE_H, x_lo, x_hi, x_c)
 
-        # 4. Bookmark Ribbon (EiBi + Bandplan)
-        if self.show_bookmarks:
+        # 4. Top Ribbon: WFM RDS Bar (when on WFM) or Bookmark Ribbon (EiBi + Bandplan)
+        if self._rds_mode:
+            self._paint_rds_bar(p, w, y_bm, self.BOOKMARK_H)
+        elif self.show_bookmarks:
             self._paint_bookmarks(p, w, y_bm, self.BOOKMARK_H)
 
         # Subtle hover crosshair
@@ -1202,8 +1237,10 @@ class WaterfallWidget(QWidget):
             # Filter cutoff numbers next to caret
             p.setFont(self._font_small)
             p.setPen(QColor(254, 240, 138))
-            p.drawText(int(x_lo) - 44, y0 + 17, 40, 14, Qt.AlignRight, f"{self.low_cut}")
-            p.drawText(int(x_hi) + 4, y0 + 17, 44, 14, Qt.AlignLeft, f"{self.high_cut}")
+            lo_txt = f"{self.low_cut // 1000}k" if abs(self.low_cut) >= 10000 else f"{self.low_cut}"
+            hi_txt = f"{self.high_cut // 1000}k" if abs(self.high_cut) >= 10000 else f"{self.high_cut}"
+            p.drawText(int(x_lo) - 44, y0 + 17, 40, 14, Qt.AlignRight, lo_txt)
+            p.drawText(int(x_hi) + 4, y0 + 17, 44, 14, Qt.AlignLeft, hi_txt)
 
         # Left & Right < > Step / Side-step buttons
         for rect, sym in ((self._left_btn_rect(), "◀"), (self._right_btn_rect(), "▶")):
@@ -1215,6 +1252,52 @@ class WaterfallWidget(QWidget):
 
         p.setPen(QPen(QColor(60, 70, 90), 1))
         p.drawLine(0, y0 + sh - 1, w, y0 + sh - 1)
+
+    def _paint_rds_bar(self, p: QPainter, w: int, y0: int, bh: int) -> None:
+        """Draw live FM Broadcast RDS text in the black strip above the frequency scale."""
+        p.fillRect(0, y0, w, bh, QColor(16, 20, 28))
+        self._bookmark_rects.clear()
+
+        has_rds = bool(self._rds_station or self._rds_text or self._rds_meta)
+        x_left = 10
+        x_right = w - 10
+
+        if not has_rds:
+            p.setFont(self._font_rds_text)
+            p.setPen(QColor(100, 116, 139))
+            p.drawText(QRect(x_left, y0, max(10, x_right - x_left), bh), Qt.AlignVCenter | Qt.AlignLeft, "Waiting for RDS...")
+        else:
+            # Right-aligned metadata (Program Type / PI / TA / Clock)
+            if self._rds_meta:
+                p.setFont(self._font_rds_meta)
+                fm_meta = QFontMetrics(self._font_rds_meta)
+                mw = min(fm_meta.horizontalAdvance(self._rds_meta) + 8, max(80, w // 3))
+                meta_rect = QRect(x_right - mw, y0, mw, bh)
+                p.setPen(QColor(148, 163, 184))
+                p.drawText(meta_rect, Qt.AlignVCenter | Qt.AlignRight, fm_meta.elidedText(self._rds_meta, Qt.ElideRight, mw))
+                x_right = meta_rect.left() - 12
+
+            # Station name (PS) in bold warm yellow
+            if self._rds_station:
+                p.setFont(self._font_rds_station)
+                fm_st = QFontMetrics(self._font_rds_station)
+                sw = min(fm_st.horizontalAdvance(self._rds_station) + 6, max(80, x_right - x_left))
+                p.setPen(QColor(253, 224, 71))
+                p.drawText(QRect(x_left, y0, sw, bh), Qt.AlignVCenter | Qt.AlignLeft, fm_st.elidedText(self._rds_station, Qt.ElideRight, sw))
+                x_left += sw + 8
+
+            # RadioText / RT+ (Artist - Title / info) in crisp white-slate
+            if self._rds_text and x_right > x_left + 20:
+                p.setFont(self._font_rds_text)
+                fm_rt = QFontMetrics(self._font_rds_text)
+                prefix = "—  " if self._rds_station else ""
+                full_rt = prefix + self._rds_text
+                avail = max(10, x_right - x_left)
+                p.setPen(QColor(226, 232, 240))
+                p.drawText(QRect(x_left, y0, avail, bh), Qt.AlignVCenter | Qt.AlignLeft, fm_rt.elidedText(full_rt, Qt.ElideRight, avail))
+
+        p.setPen(QPen(QColor(50, 60, 78), 1))
+        p.drawLine(0, y0 + bh - 1, w, y0 + bh - 1)
 
     def _paint_bookmarks(self, p: QPainter, w: int, y0: int, bh: int) -> None:
         p.fillRect(0, y0, w, bh, QColor(20, 24, 32))
@@ -1272,6 +1355,8 @@ class WaterfallWidget(QWidget):
     # Mouse & Wheel Interaction
     # ------------------------------------------------------------------
     def _hit_passband_edge(self, pos: QPoint) -> Optional[str]:
+        if self.passband_locked:
+            return None
         _, y_scale, _, _ = self._layout_y()
         if not (y_scale <= pos.y() <= y_scale + self.SCALE_H + (self.SPECTRUM_H if self.show_spectrum else 0)):
             return None
@@ -1286,6 +1371,8 @@ class WaterfallWidget(QWidget):
 
     def _hit_passband_bar(self, pos: QPoint) -> bool:
         """True when mouse is over the darker yellow passband bar on the frequency scale."""
+        if self.passband_locked:
+            return False
         _, y_scale, _, _ = self._layout_y()
         if not (y_scale + 10 <= pos.y() <= y_scale + self.SCALE_H):
             return False
