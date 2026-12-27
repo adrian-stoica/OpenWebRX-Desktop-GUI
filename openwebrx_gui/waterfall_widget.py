@@ -198,6 +198,7 @@ class WaterfallWidget(QWidget):
         self._drag_moved: bool = False
         self._drag_start_view: tuple[float, float] = (0.0, 1.0)
         self._hover_freq: Optional[int] = None
+        self._hover_passband_bar: bool = False
 
         # Rapid 2-burst scroll auto-scan trigger & visual scan sweep state
         self._wheel_acc: int = 0
@@ -933,7 +934,9 @@ class WaterfallWidget(QWidget):
 
             mip_w = self._mip_widths[lvl]
             mip_img = self._mip_qimg[lvl]
-            src_x0 = self._view_start * mip_w
+            # Align QImage texel center (k + 0.5) with exact FFT bin frequency k/N (and mipmap pair center)
+            texel_off = 0.5 * (mip_w / float(max(1, self._fft_size)))
+            src_x0 = self._view_start * mip_w + texel_off
             src_w = max(1.0, (self._view_end - self._view_start) * mip_w)
 
             # Sub-pixel offset in [0.0, 1.0) glides smoothly downward between incoming FFT frames
@@ -1187,7 +1190,11 @@ class WaterfallWidget(QWidget):
 
         # Passband trapezoid / caret on scale
         if x_hi > -10 and x_lo < w + 10:
-            p.fillRect(QRectF(x_lo, y0 + 18, max(2.0, x_hi - x_lo), sh - 18), QColor(250, 204, 21, 145))
+            bar_alpha = 195 if self._hover_passband_bar else 145
+            p.fillRect(QRectF(x_lo, y0 + 18, max(2.0, x_hi - x_lo), sh - 18), QColor(250, 204, 21, bar_alpha))
+            if self._hover_passband_bar:
+                p.setPen(QPen(QColor(254, 240, 138, 220), 1))
+                p.drawLine(int(x_lo), y0 + 18, int(x_hi), y0 + 18)
             p.setPen(QPen(QColor(253, 224, 71), 2))
             p.drawLine(int(x_lo), y0 + 18, int(x_lo), y0 + sh)
             p.drawLine(int(x_hi), y0 + 18, int(x_hi), y0 + sh)
@@ -1276,6 +1283,16 @@ class WaterfallWidget(QWidget):
         if abs(pos.x() - x_hi) <= 7:
             return "high_cut"
         return None
+
+    def _hit_passband_bar(self, pos: QPoint) -> bool:
+        """True when mouse is over the darker yellow passband bar on the frequency scale."""
+        _, y_scale, _, _ = self._layout_y()
+        if not (y_scale + 10 <= pos.y() <= y_scale + self.SCALE_H):
+            return False
+        tuned = self.center_freq + self.offset_freq
+        x_lo = self.freq_to_x(tuned + self.low_cut)
+        x_hi = self.freq_to_x(tuned + self.high_cut)
+        return (x_lo - 4.0) <= pos.x() <= (x_hi + 4.0)
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         pos = event.position().toPoint()
@@ -1376,7 +1393,8 @@ class WaterfallWidget(QWidget):
                     self.update()
                     return
 
-        if self._hit_passband_edge(pos) is not None:
+        self._hover_passband_bar = self._hit_passband_bar(pos)
+        if self._hit_passband_edge(pos) is not None or self._hover_passband_bar:
             self.setCursor(Qt.SizeHorCursor)
         else:
             self.setCursor(Qt.CrossCursor)
@@ -1394,6 +1412,7 @@ class WaterfallWidget(QWidget):
 
     def leaveEvent(self, event) -> None:
         self._hover_freq = None
+        self._hover_passband_bar = False
         self.update()
 
     def wheelEvent(self, event: QWheelEvent) -> None:
@@ -1401,6 +1420,62 @@ class WaterfallWidget(QWidget):
         if delta == 0:
             delta = event.angleDelta().x()
         if delta == 0:
+            return
+
+        # Mouse over the darker yellow passband bar on the frequency scale:
+        # - Scroll -> shift passband left/right (PBT / IF Shift, preserving bandwidth)
+        # - Shift+Scroll or Ctrl+Scroll -> widen/narrow passband filter
+        if self._hit_passband_bar(event.position().toPoint()):
+            if (delta > 0 and self._wheel_acc < 0) or (delta < 0 and self._wheel_acc > 0):
+                self._wheel_acc = 0
+            self._wheel_acc += delta
+            if abs(self._wheel_acc) < 120:
+                return
+            notches = int(self._wheel_acc / 120)
+            self._wheel_acc -= notches * 120
+            direction = 1 if notches > 0 else -1
+            bw = max(100, self.high_cut - self.low_cut)
+
+            if event.modifiers() & (Qt.ControlModifier | Qt.ShiftModifier):
+                # Widen (+1) or narrow (-1) filter bandwidth in fine 50 Hz steps
+                step = 50 * direction
+                if self.low_cut < 0 < self.high_cut:
+                    # Symmetric DSB/AM/SAM/FM/IQ passband
+                    new_lo = max(-12000, self.low_cut - step)
+                    new_hi = min(12000, self.high_cut + step)
+                    if new_hi - new_lo < 200:
+                        mid = (self.low_cut + self.high_cut) // 2
+                        new_lo, new_hi = mid - 100, mid + 100
+                elif 0 <= self.low_cut <= 400:
+                    # USB: keep low edge near carrier, expand/contract upper edge by 50 Hz
+                    new_lo = self.low_cut
+                    new_hi = max(new_lo + 200, min(12000, self.high_cut + step))
+                elif -400 <= self.high_cut <= 0:
+                    # LSB: keep high edge near carrier, expand/contract lower edge by 50 Hz
+                    new_hi = self.high_cut
+                    new_lo = min(new_hi - 200, max(-12000, self.low_cut - step))
+                else:
+                    # CW or shifted off-center passband: symmetric around filter center
+                    new_lo = max(-12000, self.low_cut - step)
+                    new_hi = min(12000, self.high_cut + step)
+                    if new_hi - new_lo < 100:
+                        mid = (self.low_cut + self.high_cut) // 2
+                        new_lo, new_hi = mid - 50, mid + 50
+            else:
+                # Shift passband left (-1) or right (+1) in fine 50 Hz steps preserving exact bandwidth
+                shift = 50 * direction
+                if self.low_cut + shift < -12000:
+                    shift = -12000 - self.low_cut
+                elif self.high_cut + shift > 12000:
+                    shift = 12000 - self.high_cut
+                new_lo = self.low_cut + shift
+                new_hi = self.high_cut + shift
+
+            if new_lo != self.low_cut or new_hi != self.high_cut:
+                self.low_cut = int(new_lo)
+                self.high_cut = int(new_hi)
+                self.passband_changed.emit(self.low_cut, self.high_cut)
+                self.update()
             return
 
         # Ctrl + Scroll or Shift + Scroll -> Zoom in/out around mouse cursor

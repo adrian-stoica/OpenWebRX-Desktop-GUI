@@ -61,6 +61,7 @@ makensis installer\OpenWebRX-GUI.nsi
 
 - **Scroll wheel** on waterfall — step frequency up / down (auto-turns pages at screen edges)
 - **2 rapid scroll bursts** — start SNR Auto-Scan in that direction (repeat in same direction to boost `10 → 15 → 18 steps/s`; scroll opposite direction, click, or press `Esc` to stop)
+- **Scroll** over the yellow passband bar — shift filter left / right (`50 Hz` PBT); **Shift / Ctrl + Scroll** — widen / narrow filter (`50 Hz`)
 - **Ctrl + Scroll** *(or **Shift + Scroll**)* — zoom in / out
 - **Left-drag** on waterfall — pan; **Left-click** — tune to frequency
 - `←` / `→` — tune down / up one step
