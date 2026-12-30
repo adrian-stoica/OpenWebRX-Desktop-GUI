@@ -12,7 +12,7 @@ from typing import Optional
 
 import numpy as np
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QImage, QPixmap, QTextCursor
+from PySide6.QtGui import QImage, QMouseEvent, QPixmap, QTextCursor
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -33,6 +33,24 @@ from .decoders.sstv import SSTV_MODES_BY_NAME
 from .dsp import AudioDSPEngine
 
 
+class _WefaxCanvasLabel(QLabel):
+    """WEFAX chart label supporting left-click to align the clicked point to the left edge."""
+
+    clicked_x_ratio = Signal(float)
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.LeftButton:
+            pm = self.pixmap()
+            if pm is not None and not pm.isNull() and pm.width() > 0:
+                x0 = (self.width() - pm.width()) * 0.5
+                rel_x = event.position().x() - x0
+                if 0.0 <= rel_x <= float(pm.width()):
+                    self.clicked_x_ratio.emit(rel_x / float(pm.width()))
+                    event.accept()
+                    return
+        super().mousePressEvent(event)
+
+
 class DigiModesPanel(QFrame):
     """Collapsible tabbed panel hosting all local PC digital mode decoders."""
 
@@ -43,6 +61,7 @@ class DigiModesPanel(QFrame):
 
     # Internal thread-safe bridge signals (DSP worker -> Qt GUI thread)
     _wefax_line_sig = Signal(object)
+    _wefax_phase_locked_sig = Signal(int)
     _sstv_start_sig = Signal(str, int, int)
     _sstv_row_sig = Signal(int, object)
     _sstv_status_sig = Signal(str)
@@ -75,10 +94,11 @@ class DigiModesPanel(QFrame):
             "QTabBar::tab:hover { color: #e2e8f0; }"
         )
 
-        # WEFAX grayscale image state
+        # WEFAX grayscale image state (stored raw/unshifted; _wefax_phase rolls live on render/save)
         self._wefax_w = self.dsp.wefax.LINE_WIDTH
         self._wefax_buf = np.zeros((256, self._wefax_w), dtype=np.uint8)
         self._wefax_rows = 0
+        self._wefax_phase = 0
         self._wefax_dirty_count = 0
 
         # SSTV RGB image state
@@ -149,8 +169,15 @@ class DigiModesPanel(QFrame):
         self.wefax_phase_slider = QSlider(Qt.Horizontal)
         self.wefax_phase_slider.setRange(0, self._wefax_w - 1)
         self.wefax_phase_slider.setValue(0)
-        self.wefax_phase_slider.setFixedWidth(90)
-        self.wefax_autophase_btn = self._small_btn("Auto Phase", "Re-arm automatic black phasing bar alignment")
+        self.wefax_phase_slider.setFixedWidth(105)
+        self.wefax_phase_slider.setToolTip("Shift entire WEFAX chart horizontally in real time (or click chart left border)")
+        self.wefax_phase_lbl = QLabel("0%")
+        self.wefax_phase_lbl.setFixedWidth(34)
+        self.wefax_phase_lbl.setStyleSheet("font-family: Consolas; border: none;")
+        self.wefax_autophase_btn = self._small_btn(
+            "Auto Phase",
+            "Re-arm automatic WMO/DWD phasing bar lock (95% black + 5% white pulse)",
+        )
 
         self.wefax_lines_lbl = QLabel("0 lines")
         self.wefax_lines_lbl.setStyleSheet("color: #94a3b8; font-family: Consolas; font-size: 8pt; border: none;")
@@ -167,6 +194,7 @@ class DigiModesPanel(QFrame):
             self.wefax_slant_lbl,
             lbl_ph,
             self.wefax_phase_slider,
+            self.wefax_phase_lbl,
             self.wefax_autophase_btn,
             self.wefax_lines_lbl,
         ):
@@ -200,9 +228,12 @@ class DigiModesPanel(QFrame):
         self.wefax_scroll.setMinimumHeight(145)
         self.wefax_scroll.setMaximumHeight(320)
         self.wefax_scroll.setStyleSheet("background-color: #070b11; border: 1px solid #1e293b;")
-        self.wefax_img_lbl = QLabel("Enable WEFAX & tune a HF Weather FAX station (e.g. DDH47 3855 / 7880 / 13882.5 kHz)...")
+        self.wefax_img_lbl = _WefaxCanvasLabel(
+            "Enable WEFAX & tune a HF Weather FAX station (e.g. DDH47 3855 / 7880 / 13882.5 kHz)..."
+        )
         self.wefax_img_lbl.setAlignment(Qt.AlignTop | Qt.AlignHCenter)
         self.wefax_img_lbl.setStyleSheet("color: #64748b; border: none; padding: 6px;")
+        self.wefax_img_lbl.setToolTip("Click anywhere on the chart to move that point to the left edge")
         self.wefax_scroll.setWidget(self.wefax_img_lbl)
         lay.addWidget(self.wefax_scroll)
         return w
@@ -528,7 +559,11 @@ class DigiModesPanel(QFrame):
     # ------------------------------------------------------------------
     def _wire_signals(self) -> None:
         # DSP callbacks -> Qt signals
-        self.dsp.wefax.set_callback(self._wefax_line_sig.emit)
+        self.dsp.wefax.set_output_raw_phase(True)
+        self.dsp.wefax.set_callback(
+            self._wefax_line_sig.emit,
+            self._wefax_phase_locked_sig.emit,
+        )
         self.dsp.sstv.set_callbacks(
             self._sstv_start_sig.emit,
             self._sstv_row_sig.emit,
@@ -541,6 +576,7 @@ class DigiModesPanel(QFrame):
         self.dsp.dsc.set_callbacks(self._dsc_msg_sig.emit, self._dsc_status_sig.emit)
 
         self._wefax_line_sig.connect(self._on_wefax_line)
+        self._wefax_phase_locked_sig.connect(self._on_wefax_phase_locked)
         self._sstv_start_sig.connect(self._on_sstv_start)
         self._sstv_row_sig.connect(self._on_sstv_row)
         self._sstv_status_sig.connect(self.sstv_status_lbl.setText)
@@ -561,8 +597,9 @@ class DigiModesPanel(QFrame):
             lambda _: self.dsp.wefax.set_lpm(float(self.wefax_lpm_combo.currentData()))
         )
         self.wefax_slant_slider.valueChanged.connect(self._on_wefax_slant)
-        self.wefax_phase_slider.valueChanged.connect(self.dsp.wefax.set_phase_shift)
-        self.wefax_autophase_btn.clicked.connect(self.dsp.wefax.arm_auto_phase)
+        self.wefax_phase_slider.valueChanged.connect(self._on_wefax_phase_slider)
+        self.wefax_img_lbl.clicked_x_ratio.connect(self._on_wefax_canvas_click)
+        self.wefax_autophase_btn.clicked.connect(self._on_wefax_arm_autophase)
         self.wefax_clear_btn.clicked.connect(self._clear_wefax)
         self.wefax_save_btn.clicked.connect(self._save_wefax_png)
 
@@ -662,6 +699,39 @@ class DigiModesPanel(QFrame):
         self.wefax_slant_lbl.setText(f"{ppm:+d} ppm")
         self.dsp.wefax.set_slant_ppm(float(ppm))
 
+    def _set_wefax_phase_ui(self, phase_px: int, update_slider: bool = True) -> None:
+        phase_px = int(phase_px) % self._wefax_w
+        self._wefax_phase = phase_px
+        pct = int(round(100.0 * phase_px / float(self._wefax_w)))
+        self.wefax_phase_lbl.setText(f"{pct}%")
+        if update_slider:
+            self.wefax_phase_slider.blockSignals(True)
+            self.wefax_phase_slider.setValue(phase_px)
+            self.wefax_phase_slider.blockSignals(False)
+        self._render_wefax(auto_scroll=False)
+
+    def _on_wefax_phase_slider(self, phase_px: int) -> None:
+        self.dsp.wefax.disarm_auto_phase()
+        self.dsp.wefax.set_phase_shift(phase_px)
+        self._set_wefax_phase_ui(phase_px, update_slider=False)
+
+    def _on_wefax_canvas_click(self, x_ratio: float) -> None:
+        if self._wefax_rows <= 0:
+            return
+        click_px = int(round(x_ratio * self._wefax_w))
+        new_phase = (self._wefax_phase + click_px) % self._wefax_w
+        self.dsp.wefax.disarm_auto_phase()
+        self.dsp.wefax.set_phase_shift(new_phase)
+        self._set_wefax_phase_ui(new_phase, update_slider=True)
+
+    def _on_wefax_phase_locked(self, phase_px: int) -> None:
+        self._set_wefax_phase_ui(phase_px, update_slider=True)
+        self.log_message.emit(f"WEFAX Auto-Phase locked at {phase_px} px ({round(100.0 * phase_px / self._wefax_w)}%)")
+
+    def _on_wefax_arm_autophase(self) -> None:
+        self.dsp.wefax.arm_auto_phase()
+        self.log_message.emit("WEFAX Auto-Phase armed (waiting for WMO phasing header)")
+
     def _preset_wefax(self, dial_hz: int) -> None:
         self.tabs.setCurrentIndex(0)
         self.wefax_enable_chk.setChecked(True)
@@ -669,8 +739,14 @@ class DigiModesPanel(QFrame):
 
     def _clear_wefax(self) -> None:
         self._wefax_rows = 0
+        self._wefax_phase = 0
         self._wefax_buf = np.zeros((256, self._wefax_w), dtype=np.uint8)
+        self.wefax_phase_slider.blockSignals(True)
+        self.wefax_phase_slider.setValue(0)
+        self.wefax_phase_slider.blockSignals(False)
+        self.wefax_phase_lbl.setText("0%")
         self.wefax_lines_lbl.setText("0 lines")
+        self.wefax_img_lbl.setCursor(Qt.ArrowCursor)
         self.wefax_img_lbl.setPixmap(QPixmap())
         self.wefax_img_lbl.setText("WEFAX buffer cleared — waiting for scanlines...")
         self.dsp.wefax.reset()
@@ -694,21 +770,27 @@ class DigiModesPanel(QFrame):
         # Update QPixmap every 2 lines (~1 Hz at 120 LPM) to keep Qt ultra-snappy
         if self._wefax_dirty_count >= 2 or self._wefax_rows <= 4:
             self._wefax_dirty_count = 0
-            self._render_wefax()
+            self._render_wefax(auto_scroll=True)
 
-    def _render_wefax(self) -> None:
+    def _render_wefax(self, auto_scroll: bool = True) -> None:
         if self._wefax_rows <= 0:
             return
-        view = np.ascontiguousarray(self._wefax_buf[: self._wefax_rows])
+        vbar = self.wefax_scroll.verticalScrollBar()
+        was_at_bottom = (vbar.maximum() == 0) or (vbar.value() >= vbar.maximum() - 28)
+        raw_view = self._wefax_buf[: self._wefax_rows]
+        if self._wefax_phase:
+            view = np.ascontiguousarray(np.roll(raw_view, -self._wefax_phase, axis=1))
+        else:
+            view = np.ascontiguousarray(raw_view)
         h, w = view.shape
         qimg = QImage(view.data, w, h, w, QImage.Format_Grayscale8).copy()
         target_w = max(480, self.wefax_scroll.viewport().width() - 18)
         pix = QPixmap.fromImage(qimg).scaledToWidth(target_w, Qt.SmoothTransformation)
         self.wefax_img_lbl.setText("")
+        self.wefax_img_lbl.setCursor(Qt.SplitHCursor)
         self.wefax_img_lbl.setPixmap(pix)
-        # Auto-scroll to latest bottom line
-        vbar = self.wefax_scroll.verticalScrollBar()
-        vbar.setValue(vbar.maximum())
+        if auto_scroll and was_at_bottom:
+            vbar.setValue(vbar.maximum())
 
     def _save_wefax_png(self) -> None:
         if self._wefax_rows <= 0:
@@ -716,7 +798,11 @@ class DigiModesPanel(QFrame):
         os.makedirs(self._save_dir, exist_ok=True)
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         path = os.path.join(self._save_dir, f"wefax_{stamp}.png")
-        view = np.ascontiguousarray(self._wefax_buf[: self._wefax_rows])
+        raw_view = self._wefax_buf[: self._wefax_rows]
+        if self._wefax_phase:
+            view = np.ascontiguousarray(np.roll(raw_view, -self._wefax_phase, axis=1))
+        else:
+            view = np.ascontiguousarray(raw_view)
         h, w = view.shape
         qimg = QImage(view.data, w, h, w, QImage.Format_Grayscale8).copy()
         if qimg.save(path, "PNG"):
